@@ -68,6 +68,9 @@ pub struct AuditReport {
     /// Baseline entries that matched no current finding.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub removed_findings: Vec<BaselineEntry>,
+    /// Effective CLI rule filter, when rule filters were requested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_filter: Option<RuleFilterMetadata>,
 }
 
 fn is_zero(value: &usize) -> bool {
@@ -906,6 +909,13 @@ pub fn to_sarif(report: &AuditReport) -> serde_json::Value {
         })
         .collect();
 
+    let mut properties = serde_json::json!({
+        "note": "Bounded deterministic heuristics; this is not a security certification."
+    });
+    if let Some(filter) = &report.rule_filter {
+        properties["rule_filter"] = serde_json::json!(filter);
+    }
+
     serde_json::json!({
         "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
         "version": "2.1.0",
@@ -918,9 +928,7 @@ pub fn to_sarif(report: &AuditReport) -> serde_json::Value {
                 }
             },
             "results": results,
-            "properties": {
-                "note": "Bounded deterministic heuristics; this is not a security certification."
-            },
+            "properties": properties,
         }],
     })
 }
@@ -976,6 +984,73 @@ impl AuditConfig {
         Ok(())
     }
 
+    /// Resolve CLI rule filters against this configuration.
+    ///
+    /// Precedence, highest first:
+    /// 1. A non-empty `--rule` include list overrides [`AuditConfig::enabled`]
+    ///    and is the allow-list. Experimental rules may be included explicitly.
+    /// 2. Otherwise [`AuditConfig::enabled`] applies, or every non-experimental
+    ///    rule when it is absent.
+    /// 3. `--ignore-rule` ids are removed from the resulting set.
+    ///
+    /// Unknown ids, an id in both lists, and a non-empty filter that resolves
+    /// to no rules are rejected. Returns the configuration to execute (with
+    /// `enabled` set to the effective rule set) and metadata describing the
+    /// effective filter.
+    pub fn resolve_rule_filter(
+        &self,
+        filter: &RuleFilter,
+    ) -> Result<(AuditConfig, RuleFilterMetadata)> {
+        self.validate()?;
+        let mut include = BTreeSet::new();
+        for id in &filter.include {
+            validate_rule_id(id)?;
+            include.insert(id.as_str());
+        }
+        let mut ignore = BTreeSet::new();
+        for id in &filter.ignore {
+            validate_rule_id(id)?;
+            ignore.insert(id.as_str());
+        }
+        for id in &include {
+            if ignore.contains(id) {
+                return Err(ObservatoryError::invalid(format!(
+                    "audit rule `{id}` cannot be both included (--rule) and ignored (--ignore-rule)"
+                )));
+            }
+        }
+        let baseline: BTreeSet<&str> = if include.is_empty() {
+            match &self.enabled {
+                Some(ids) => ids.iter().map(String::as_str).collect(),
+                None => RULE_IDS
+                    .iter()
+                    .copied()
+                    .filter(|id| !EXPERIMENTAL_RULE_IDS.contains(id))
+                    .collect(),
+            }
+        } else {
+            include.clone()
+        };
+        let effective: Vec<String> = baseline
+            .into_iter()
+            .filter(|id| !ignore.contains(id))
+            .map(str::to_string)
+            .collect();
+        if !filter.is_empty() && effective.is_empty() {
+            return Err(ObservatoryError::invalid(
+                "audit rule filters select no rules; adjust --rule or --ignore-rule",
+            ));
+        }
+        let metadata = RuleFilterMetadata {
+            include: include.into_iter().map(str::to_string).collect(),
+            ignore: ignore.into_iter().map(str::to_string).collect(),
+            effective: effective.clone(),
+        };
+        let mut resolved = self.clone();
+        resolved.enabled = Some(effective);
+        Ok((resolved, metadata))
+    }
+
     fn apply(&self, report: AuditReport) -> AuditReport {
         let enabled: BTreeSet<&str> = match &self.enabled {
             Some(ids) => ids.iter().map(String::as_str).collect(),
@@ -999,12 +1074,47 @@ impl AuditConfig {
     }
 }
 
+/// Repeatable CLI include/ignore filters over the audit rule registry.
+///
+/// Resolution against [`AuditConfig`] is documented on
+/// [`AuditConfig::resolve_rule_filter`]. An empty filter leaves the
+/// configuration unchanged.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct RuleFilter {
+    /// Rule ids to include (`--rule`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub include: Vec<String>,
+    /// Rule ids to exclude (`--ignore-rule`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ignore: Vec<String>,
+}
+
+impl RuleFilter {
+    /// Whether neither include nor ignore ids were requested.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.include.is_empty() && self.ignore.is_empty()
+    }
+}
+
+/// Effective audit rule filter recorded in JSON and SARIF metadata.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuleFilterMetadata {
+    /// Requested `--rule` ids, sorted and deduplicated.
+    pub include: Vec<String>,
+    /// Requested `--ignore-rule` ids, sorted and deduplicated.
+    pub ignore: Vec<String>,
+    /// Effective rule ids that ran, sorted and deduplicated.
+    pub effective: Vec<String>,
+}
+
 fn validate_rule_id(id: &str) -> Result<()> {
     if RULE_IDS.contains(&id) {
         Ok(())
     } else {
         Err(ObservatoryError::invalid(format!(
-            "unknown audit rule id `{id}`; expected one of: {}",
+            "unknown audit rule id `{id}`; expected one of: {} (run `stellar-contract-platform audit rules` to list valid ids)",
             RULE_IDS.join(", ")
         )))
     }
@@ -1029,21 +1139,41 @@ impl AuditReport {
             suppressed: 0,
             baselined_findings: Vec::new(),
             removed_findings: Vec::new(),
+            rule_filter: None,
         }
     }
 
     /// Merge two reports into one.
     #[must_use]
     pub fn merge(self, other: AuditReport) -> AuditReport {
-        let mut findings = self.findings;
-        findings.extend(other.findings);
+        let AuditReport {
+            mut findings,
+            suppressed,
+            rule_filter,
+            ..
+        } = self;
+        let AuditReport {
+            findings: other_findings,
+            suppressed: other_suppressed,
+            rule_filter: other_filter,
+            ..
+        } = other;
+        findings.extend(other_findings);
         let mut report = AuditReport::from_findings(findings);
-        report.suppressed = self.suppressed + other.suppressed;
+        report.suppressed = suppressed + other_suppressed;
         report.baselined_findings = self.baselined_findings;
         report.baselined_findings.extend(other.baselined_findings);
         report.removed_findings = self.removed_findings;
         report.removed_findings.extend(other.removed_findings);
+        report.rule_filter = rule_filter.or(other_filter);
         report
+    }
+
+    /// Record the effective rule filter metadata on this report.
+    #[must_use]
+    pub fn with_rule_filter(mut self, filter: RuleFilterMetadata) -> AuditReport {
+        self.rule_filter = Some(filter);
+        self
     }
 
     /// Count findings of a severity.
@@ -1085,6 +1215,7 @@ impl AuditReport {
         baseline.validate(today)?;
         let today_days = days_from_iso_date(today)?;
         let mut match_counts = vec![0usize; baseline.suppressions.len()];
+        let rule_filter = self.rule_filter;
         let mut findings = Vec::with_capacity(self.findings.len());
         let mut suppressed = self.suppressed;
         let mut suppressed_findings = 0usize;
@@ -1107,6 +1238,7 @@ impl AuditReport {
         report.suppressed = suppressed;
         report.baselined_findings = self.baselined_findings;
         report.removed_findings = self.removed_findings;
+        report.rule_filter = rule_filter;
 
         let entries: Vec<SuppressionMatchCount> = baseline
             .suppressions
@@ -2745,6 +2877,109 @@ mod tests {
         assert!(error
             .to_string()
             .contains("unknown audit rule id `artifact.nope`"));
+    }
+
+    fn rule_filter(include: &[&str], ignore: &[&str]) -> RuleFilter {
+        RuleFilter {
+            include: include.iter().map(|id| (*id).to_string()).collect(),
+            ignore: ignore.iter().map(|id| (*id).to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn rule_filter_include_overrides_config_enabled_and_ignore_subtracts() {
+        let config = AuditConfig {
+            enabled: Some(vec!["spec.error".to_string()]),
+            severity: BTreeMap::from([("artifact.no-code".to_string(), FindingSeverity::Error)]),
+        };
+        let (resolved, metadata) = config
+            .resolve_rule_filter(&rule_filter(
+                &["artifact.no-code", "function.unknown-type"],
+                &["function.empty-name"],
+            ))
+            .unwrap();
+        assert_eq!(
+            resolved.enabled,
+            Some(vec![
+                "artifact.no-code".to_string(),
+                "function.unknown-type".to_string()
+            ])
+        );
+        assert_eq!(resolved.severity, config.severity);
+        assert_eq!(
+            metadata,
+            RuleFilterMetadata {
+                include: vec![
+                    "artifact.no-code".to_string(),
+                    "function.unknown-type".to_string()
+                ],
+                ignore: vec!["function.empty-name".to_string()],
+                effective: vec![
+                    "artifact.no-code".to_string(),
+                    "function.unknown-type".to_string()
+                ],
+            }
+        );
+
+        let configured = AuditConfig {
+            enabled: Some(vec![
+                "artifact.no-code".to_string(),
+                "spec.error".to_string(),
+            ]),
+            severity: BTreeMap::new(),
+        };
+        let (subtracted, metadata) = configured
+            .resolve_rule_filter(&rule_filter(&[], &["spec.error"]))
+            .unwrap();
+        assert_eq!(
+            subtracted.enabled,
+            Some(vec!["artifact.no-code".to_string()])
+        );
+        assert_eq!(metadata.effective, vec!["artifact.no-code".to_string()]);
+
+        let default_config = AuditConfig::default();
+        let (ignored, metadata) = default_config
+            .resolve_rule_filter(&rule_filter(&[], &["spec.error"]))
+            .unwrap();
+        assert_eq!(
+            metadata.effective,
+            RULE_IDS
+                .iter()
+                .copied()
+                .filter(|id| !EXPERIMENTAL_RULE_IDS.contains(id) && *id != "spec.error")
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(ignored.enabled, Some(metadata.effective));
+    }
+
+    #[test]
+    fn rule_filter_rejects_conflicts_and_empty_effective_sets() {
+        let config = AuditConfig::default();
+        let conflict = config
+            .resolve_rule_filter(&rule_filter(&["artifact.no-code"], &["artifact.no-code"]))
+            .unwrap_err();
+        assert!(conflict.to_string().contains("both included"));
+
+        let config = AuditConfig {
+            enabled: Some(vec!["artifact.no-code".to_string()]),
+            severity: BTreeMap::new(),
+        };
+        let empty = config
+            .resolve_rule_filter(&rule_filter(&[], &["artifact.no-code"]))
+            .unwrap_err();
+        assert!(empty.to_string().contains("select no rules"));
+
+        let unknown = config
+            .resolve_rule_filter(&rule_filter(&["artifact.nope"], &[]))
+            .unwrap_err();
+        assert!(unknown.to_string().contains("unknown audit rule id"));
+
+        let default_config = AuditConfig::default();
+        let (resolved, metadata) = default_config
+            .resolve_rule_filter(&rule_filter(&[], &["artifact.no-code"]))
+            .unwrap();
+        assert_eq!(resolved.enabled, Some(metadata.effective));
     }
 
     #[test]

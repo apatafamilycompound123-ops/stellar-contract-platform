@@ -226,12 +226,18 @@ pub struct ApiSection {
     /// Optional file path for persistent API keys.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_store_path: Option<PathBuf>,
+    /// Optional file path for persistent background job state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_store_path: Option<PathBuf>,
     /// Reverse proxies whose forwarding headers are trusted.
     #[serde(default)]
     pub trusted_proxies: crate::config::TrustedProxyConfig,
     /// Defensive response headers sent on every API response.
     #[serde(default)]
     pub security_headers: crate::config::SecurityHeadersConfig,
+    /// Optional durable audit log configuration.
+    #[serde(default)]
+    pub audit_log: crate::config::AuditLogConfig,
 }
 
 fn default_true() -> bool {
@@ -248,8 +254,10 @@ impl Default for ApiSection {
             cors: CorsSection::default(),
             webhook_store_path: None,
             key_store_path: None,
+            job_store_path: None,
             trusted_proxies: crate::config::TrustedProxyConfig::default(),
             security_headers: crate::config::SecurityHeadersConfig::default(),
+            audit_log: crate::config::AuditLogConfig::default(),
         }
     }
 }
@@ -622,6 +630,7 @@ impl ProjectConfig {
         self.rpc_max_response_bytes()?;
         self.trusted_proxies().validate()?;
         self.security_headers().validate()?;
+        self.audit_log().validate()?;
         self.ci.failure_statuses()?;
         validate_api_route_keys(self.api.route_limits.keys().map(String::as_str))?;
         crate::config::validate_key_limits(&self.key_limits())?;
@@ -751,6 +760,12 @@ impl ProjectConfig {
         self.api.security_headers.clone()
     }
 
+    /// Resolve the durable audit log configuration.
+    #[must_use]
+    pub fn audit_log(&self) -> crate::config::AuditLogConfig {
+        self.api.audit_log.clone()
+    }
+
     /// Resolve the rate-limit configuration.
     #[must_use]
     pub fn rate_limit(&self) -> RateLimitConfig {
@@ -809,6 +824,12 @@ impl ProjectConfig {
     #[must_use]
     pub fn key_store_path(&self) -> Option<&Path> {
         self.api.key_store_path.as_deref()
+    }
+
+    /// Resolve the job store file path, if configured.
+    #[must_use]
+    pub fn job_store_path(&self) -> Option<&Path> {
+        self.api.job_store_path.as_deref()
     }
 
     /// Resolve the default network label, if configured.

@@ -127,6 +127,85 @@ fn api_route_matches(pattern: &str, path: &str) -> bool {
             })
 }
 
+fn default_audit_max_file_bytes() -> u64 {
+    crate::audit::DEFAULT_AUDIT_MAX_FILE_BYTES
+}
+
+fn default_audit_max_file_events() -> usize {
+    crate::audit::DEFAULT_AUDIT_MAX_FILE_EVENTS
+}
+
+fn default_audit_retained_files() -> usize {
+    crate::audit::DEFAULT_AUDIT_RETAINED_FILES
+}
+
+/// Configuration for durable audit-event persistence.
+///
+/// Persistence is opt-in: when `path` is absent the audit log stays in memory.
+/// When set, events are appended as JSON lines to `path`, with rotation by
+/// size or event count and at most `retained_files` files kept in total
+/// (including the active file).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuditLogConfig {
+    /// File path for persisted audit events. Absent keeps the in-memory log.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<PathBuf>,
+    /// Maximum bytes per active file before rotation.
+    #[serde(default = "default_audit_max_file_bytes")]
+    pub max_file_bytes: u64,
+    /// Maximum events per active file before rotation.
+    #[serde(default = "default_audit_max_file_events")]
+    pub max_file_events: usize,
+    /// Number of audit log files retained, including the active file.
+    #[serde(default = "default_audit_retained_files")]
+    pub retained_files: usize,
+}
+
+impl Default for AuditLogConfig {
+    fn default() -> Self {
+        AuditLogConfig {
+            path: None,
+            max_file_bytes: default_audit_max_file_bytes(),
+            max_file_events: default_audit_max_file_events(),
+            retained_files: default_audit_retained_files(),
+        }
+    }
+}
+
+impl AuditLogConfig {
+    /// Whether file-backed persistence is enabled.
+    #[must_use]
+    pub fn is_enabled(&self) -> bool {
+        self.path.is_some()
+    }
+
+    /// Reject zero rotation limits and paths that do not name a file.
+    pub fn validate(&self) -> Result<()> {
+        if self.max_file_bytes == 0 {
+            return Err(ObservatoryError::invalid(
+                "audit_log.max_file_bytes must be greater than 0",
+            ));
+        }
+        if self.max_file_events == 0 {
+            return Err(ObservatoryError::invalid(
+                "audit_log.max_file_events must be greater than 0",
+            ));
+        }
+        if self.retained_files == 0 {
+            return Err(ObservatoryError::invalid(
+                "audit_log.retained_files must be greater than 0",
+            ));
+        }
+        if let Some(path) = &self.path {
+            if path.as_os_str().is_empty() || path.file_name().is_none() {
+                return Err(ObservatoryError::invalid("audit_log.path must name a file"));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Configuration for the platform/API layer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -160,6 +239,10 @@ pub struct PlatformConfig {
     /// store.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_store_path: Option<PathBuf>,
+    /// Optional file path for persistent background job state. Absent keeps
+    /// the in-memory queue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_store_path: Option<PathBuf>,
     /// Reverse proxies whose forwarding headers are trusted. Empty disables
     /// forwarded-header handling.
     #[serde(default)]
@@ -167,6 +250,9 @@ pub struct PlatformConfig {
     /// Response security headers sent on every API response.
     #[serde(default)]
     pub security_headers: SecurityHeadersConfig,
+    /// Optional durable audit log configuration. Absent keeps the in-memory log.
+    #[serde(default)]
+    pub audit_log: AuditLogConfig,
 }
 
 fn default_true() -> bool {
@@ -183,8 +269,10 @@ impl Default for PlatformConfig {
             cors: CorsConfig::default(),
             webhook_store_path: None,
             key_store_path: None,
+            job_store_path: None,
             trusted_proxies: TrustedProxyConfig::default(),
             security_headers: SecurityHeadersConfig::default(),
+            audit_log: AuditLogConfig::default(),
         }
     }
 }
@@ -540,6 +628,7 @@ impl PlatformConfig {
         })?;
         config.trusted_proxies.validate()?;
         config.security_headers.validate()?;
+        config.audit_log.validate()?;
         validate_api_route_keys(config.route_limits.keys().map(String::as_str))?;
         validate_rate_limit_config("rate_limit", &config.rate_limit)?;
         for (route, limit) in &config.route_limits {
@@ -903,5 +992,61 @@ mod tests {
         .unwrap();
         assert!(config.cors.allows_any_origin());
         assert!(!config.cors.credentials_allowed());
+    }
+
+    #[test]
+    fn audit_log_defaults_to_memory_and_parses_limits() {
+        let config = PlatformConfig::default();
+        assert!(!config.audit_log.is_enabled());
+        assert_eq!(
+            config.audit_log.max_file_bytes,
+            crate::audit::DEFAULT_AUDIT_MAX_FILE_BYTES
+        );
+        assert_eq!(
+            config.audit_log.max_file_events,
+            crate::audit::DEFAULT_AUDIT_MAX_FILE_EVENTS
+        );
+        assert_eq!(
+            config.audit_log.retained_files,
+            crate::audit::DEFAULT_AUDIT_RETAINED_FILES
+        );
+
+        let config = PlatformConfig::from_json(&json!({
+            "audit_log": {
+                "path": "var/audit.jsonl",
+                "max_file_bytes": 1024,
+                "max_file_events": 50,
+                "retained_files": 3
+            }
+        }))
+        .unwrap();
+        assert!(config.audit_log.is_enabled());
+        assert_eq!(config.audit_log.max_file_bytes, 1024);
+        assert_eq!(config.audit_log.max_file_events, 50);
+        assert_eq!(config.audit_log.retained_files, 3);
+    }
+
+    #[test]
+    fn audit_log_rejects_invalid_limits_and_paths() {
+        for field in ["max_file_bytes", "max_file_events", "retained_files"] {
+            let mut value = json!({ "audit_log": { "path": "audit.jsonl" } });
+            value["audit_log"][field] = json!(0);
+            let error = PlatformConfig::from_json(&value).unwrap_err();
+            assert!(
+                matches!(error, ObservatoryError::InvalidInput(_)),
+                "{field}: {error}"
+            );
+        }
+        let error = PlatformConfig::from_json(&json!({
+            "audit_log": { "path": "" }
+        }))
+        .unwrap_err();
+        assert!(error.to_string().contains("audit_log.path"), "{error}");
+
+        let error = PlatformConfig::from_json(&json!({
+            "audit_log": { "unknown": true }
+        }))
+        .unwrap_err();
+        assert!(matches!(error, ObservatoryError::InvalidInput(_)));
     }
 }

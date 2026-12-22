@@ -11,12 +11,35 @@ stellar-contract-platform [OPTIONS] <COMMAND>
 | `--json` | Emit a machine-readable JSON report envelope. Equivalent to `--format json`; when both are given, `--json` wins. |
 | `--format <human\|json\|sarif>` | Output format; defaults to `human`. `text` is accepted as an alias for `human`. `sarif` is accepted only by `inspect --security`. |
 | `--compact` | With JSON output, emit each report as a single compact line ending in one newline. Requires `--json` or `--format json`; rejected for text and SARIF output. Pretty JSON remains the default. |
+| `--output <FILE>` | Write the primary command report atomically to `FILE` instead of stdout. Supports human, JSON, SARIF, and JUnit reports. Diagnostics stay on stderr and stdout stays empty. Rejected for `api serve`, directories, and symlink targets. |
 | `--config <FILE>` | Project configuration file; discovered automatically when omitted. |
 | `--profile <NAME>` | Select a per-network configuration profile. See [configuration.md](configuration.md#per-network-profiles). |
 | `-q`, `--quiet` | Suppress non-essential diagnostics (progress/notes and the `api serve` listening banner). Primary results still print, and `--quiet` wins over `--verbose`. |
 | `-v`, `--verbose` | Emit diagnostics to stderr (repeatable). Diagnostics never go to stdout, so piped result output stays clean. |
 | `-h`, `--help` | Print help. |
 | `-V`, `--version` | Print version. |
+
+### Output files (`--output`)
+
+`--output <FILE>` redirects the primary command report from stdout to `FILE`.
+The report is produced in memory and written to a unique temporary file in the
+target directory, which is renamed into place only when the command completes
+successfully. A failed command leaves an existing target file untouched and
+cleans up the temporary file, so a report is either written completely or not
+at all. Output paths that name a directory or a symbolic link are rejected
+(exit `3`), and the parent directory must already exist.
+
+When `--output` is set, stdout stays empty (including for diagnostics such as
+`--verbose`; JSON error reports are sent to stderr) and exit codes are
+unchanged. Commands that complete with a nonzero verdict such as `compat`
+(exit `6`) or `verify artifact` (exit `7`) still write their report.
+
+`--output` only selects the destination; format selection is unchanged:
+`--json` still wins over `--format`, and `--format sarif` / `--format junit`
+keep their command restrictions. Command-specific secondary output options
+such as `verify interface --dump-interface <FILE>` remain independent: they
+write their own file as before and may be combined with `--output`. `api serve`
+has no report and rejects `--output`.
 
 ## Commands
 

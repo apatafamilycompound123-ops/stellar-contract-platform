@@ -227,6 +227,289 @@ fn inspect_security_rejects_an_invalid_baseline() {
         .stderr(predicate::str::contains("unknown audit rule id"));
 }
 
+fn multi_finding_entries() -> Vec<ScSpecEntry> {
+    vec![
+        spec_function("", &[("x", ty_udt("Missing"))], None),
+        spec_function("dup", &[], None),
+        spec_function("dup", &[], None),
+    ]
+}
+
+fn inspect_security_json(extra_args: &[&str]) -> serde_json::Value {
+    let file = write_temp(&module_with_spec(&multi_finding_entries()), ".wasm");
+    let path = file.path().to_str().unwrap().to_string();
+    let mut args = vec!["inspect", path.as_str(), "--security", "--json"];
+    args.extend_from_slice(extra_args);
+    let output = binary().args(&args).assert().success().get_output().clone();
+    serde_json::from_slice(&output.stdout).expect("valid inspect JSON")
+}
+
+#[test]
+fn inspect_security_rule_filter_includes_only_listed_rules() {
+    let document = inspect_security_json(&[
+        "--rule",
+        "artifact.no-code",
+        "--rule",
+        "function.unknown-type",
+    ]);
+    let findings = document["data"]["audit"]["findings"]
+        .as_array()
+        .expect("findings");
+    let ids: Vec<&str> = findings
+        .iter()
+        .map(|finding| finding["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, vec!["artifact.no-code", "function.unknown-type"]);
+    assert_eq!(
+        document["data"]["audit"]["rule_filter"],
+        serde_json::json!({
+            "include": ["artifact.no-code", "function.unknown-type"],
+            "ignore": [],
+            "effective": ["artifact.no-code", "function.unknown-type"],
+        })
+    );
+}
+
+#[test]
+fn inspect_security_rule_filter_ignores_listed_rules() {
+    let document = inspect_security_json(&["--ignore-rule", "artifact.no-code"]);
+    let findings = document["data"]["audit"]["findings"]
+        .as_array()
+        .expect("findings");
+    assert!(!findings.is_empty());
+    assert!(findings
+        .iter()
+        .all(|finding| finding["id"] != "artifact.no-code"));
+    assert!(findings
+        .iter()
+        .any(|finding| finding["id"] == "function.empty-name"));
+    assert_eq!(
+        document["data"]["audit"]["rule_filter"]["ignore"],
+        serde_json::json!(["artifact.no-code"])
+    );
+}
+
+#[test]
+fn inspect_security_rule_filter_combines_include_and_ignore() {
+    let document = inspect_security_json(&[
+        "--rule",
+        "artifact.no-code",
+        "--rule",
+        "function.unknown-type",
+        "--ignore-rule",
+        "function.empty-name",
+    ]);
+    let findings = document["data"]["audit"]["findings"]
+        .as_array()
+        .expect("findings");
+    let ids: Vec<&str> = findings
+        .iter()
+        .map(|finding| finding["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, vec!["artifact.no-code", "function.unknown-type"]);
+    assert_eq!(
+        document["data"]["audit"]["rule_filter"],
+        serde_json::json!({
+            "include": ["artifact.no-code", "function.unknown-type"],
+            "ignore": ["function.empty-name"],
+            "effective": ["artifact.no-code", "function.unknown-type"],
+        })
+    );
+}
+
+#[test]
+fn inspect_security_rule_filter_takes_precedence_over_config_enabled() {
+    let config = write_temp(
+        b"audit:\n  enabled:\n    - spec.error\n  severity:\n    artifact.no-code: ERROR\n",
+        ".yml",
+    );
+    let document = inspect_security_json(&[
+        "--config",
+        config.path().to_str().unwrap(),
+        "--rule",
+        "artifact.no-code",
+    ]);
+    let findings = document["data"]["audit"]["findings"]
+        .as_array()
+        .expect("findings");
+    assert_eq!(findings.len(), 1);
+    assert_eq!(findings[0]["id"], "artifact.no-code");
+    assert_eq!(findings[0]["severity"], "ERROR");
+    assert_eq!(
+        document["data"]["audit"]["rule_filter"]["effective"],
+        serde_json::json!(["artifact.no-code"])
+    );
+}
+
+#[test]
+fn inspect_security_rule_filter_rejects_conflicts() {
+    let file = write_temp(&module_with_spec(&contract_entries()), ".wasm");
+    binary()
+        .args([
+            "inspect",
+            file.path().to_str().unwrap(),
+            "--security",
+            "--rule",
+            "artifact.no-code",
+            "--ignore-rule",
+            "artifact.no-code",
+        ])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("artifact.no-code"))
+        .stderr(predicate::str::contains("both included"));
+}
+
+#[test]
+fn inspect_security_rule_filter_rejects_unknown_ids_with_guidance() {
+    let file = write_temp(&module_with_spec(&contract_entries()), ".wasm");
+    for flag in ["--rule", "--ignore-rule"] {
+        binary()
+            .args([
+                "inspect",
+                file.path().to_str().unwrap(),
+                "--security",
+                flag,
+                "artifact.nope",
+            ])
+            .assert()
+            .code(2)
+            .stderr(predicate::str::contains(
+                "unknown audit rule id `artifact.nope`",
+            ))
+            .stderr(predicate::str::contains("artifact.no-code"))
+            .stderr(predicate::str::contains("audit rules"));
+    }
+}
+
+#[test]
+fn inspect_security_rule_filter_rejects_an_empty_effective_set() {
+    let file = write_temp(&module_with_spec(&contract_entries()), ".wasm");
+    let config = write_temp(b"audit:\n  enabled:\n    - artifact.no-code\n", ".yml");
+    binary()
+        .args([
+            "inspect",
+            file.path().to_str().unwrap(),
+            "--security",
+            "--config",
+            config.path().to_str().unwrap(),
+            "--ignore-rule",
+            "artifact.no-code",
+        ])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("select no rules"));
+}
+
+#[test]
+fn inspect_security_rule_filter_requires_security_flag() {
+    let file = write_temp(&module_with_spec(&contract_entries()), ".wasm");
+    binary()
+        .args([
+            "inspect",
+            file.path().to_str().unwrap(),
+            "--rule",
+            "artifact.no-code",
+        ])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("--security"));
+}
+
+#[test]
+fn inspect_security_rule_filter_is_omitted_without_flags() {
+    let file = write_temp(&module_with_spec(&contract_entries()), ".wasm");
+    let output = binary()
+        .args([
+            "inspect",
+            file.path().to_str().unwrap(),
+            "--security",
+            "--json",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let document: serde_json::Value = serde_json::from_slice(&output).unwrap();
+    assert!(document["data"]["audit"].get("rule_filter").is_none());
+}
+
+#[test]
+fn inspect_security_rule_filter_applies_to_sarif_and_metadata() {
+    let file = write_temp(&module_with_spec(&multi_finding_entries()), ".wasm");
+    let output = binary()
+        .args([
+            "inspect",
+            file.path().to_str().unwrap(),
+            "--security",
+            "--rule",
+            "artifact.no-code",
+            "--rule",
+            "function.unknown-type",
+            "--ignore-rule",
+            "function.empty-name",
+            "--format",
+            "sarif",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let document: serde_json::Value = serde_json::from_slice(&output).unwrap();
+    let rules = document["runs"][0]["tool"]["driver"]["rules"]
+        .as_array()
+        .expect("rules");
+    let results = document["runs"][0]["results"].as_array().expect("results");
+    assert_eq!(rules.len(), 2);
+    assert_eq!(rules[0]["id"], "artifact.no-code");
+    assert_eq!(rules[1]["id"], "function.unknown-type");
+    assert!(!results.is_empty());
+    assert!(results.iter().all(|result| matches!(
+        result["ruleId"].as_str(),
+        Some("artifact.no-code" | "function.unknown-type")
+    )));
+    assert_eq!(
+        document["runs"][0]["properties"]["rule_filter"],
+        serde_json::json!({
+            "include": ["artifact.no-code", "function.unknown-type"],
+            "ignore": ["function.empty-name"],
+            "effective": ["artifact.no-code", "function.unknown-type"],
+        })
+    );
+}
+
+#[test]
+fn inspect_security_rule_filter_can_select_experimental_rules() {
+    let file = write_temp(&minimal_module(), ".wasm");
+    let output = binary()
+        .args([
+            "inspect",
+            file.path().to_str().unwrap(),
+            "--security",
+            "--rule",
+            "artifact.no-contract-spec",
+            "--json",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let document: serde_json::Value = serde_json::from_slice(&output).unwrap();
+    let findings = document["data"]["audit"]["findings"]
+        .as_array()
+        .expect("findings");
+    assert_eq!(findings.len(), 1);
+    assert_eq!(findings[0]["id"], "artifact.no-contract-spec");
+    assert_eq!(findings[0]["experimental"], true);
+    assert_eq!(
+        document["data"]["audit"]["rule_filter"]["effective"],
+        serde_json::json!(["artifact.no-contract-spec"])
+    );
+}
+
 #[test]
 fn inspect_security_baseline_comparison_reports_only_new_findings() {
     let mut entries = contract_entries();
@@ -2987,4 +3270,138 @@ fn verify_batch_junit_outputs_xml_and_rejects_other_commands() {
         .stderr(predicate::str::contains(
             "JUnit output is only available for `verify batch`",
         ));
+}
+
+#[test]
+fn output_writes_json_sarif_and_human_reports_atomically() {
+    let directory = tempfile::tempdir().unwrap();
+    let json_path = directory.path().join("doctor.json");
+    let human_path = directory.path().join("doctor.txt");
+    let sarif_path = directory.path().join("inspect.sarif");
+
+    let expected_json = binary().args(["doctor", "--json"]).output().unwrap();
+    assert!(expected_json.status.success());
+    let output = binary()
+        .args([
+            "doctor",
+            "--json",
+            "--output",
+            json_path.to_str().unwrap(),
+            "--verbose",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert!(output.stdout.is_empty(), "stdout must stay empty");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("running `doctor`"));
+    assert_eq!(std::fs::read(&json_path).unwrap(), expected_json.stdout);
+    let document: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&json_path).unwrap()).unwrap();
+    assert_eq!(document["kind"], "doctor");
+
+    let expected_human = binary().args(["doctor"]).output().unwrap();
+    assert!(expected_human.status.success());
+    let output = binary()
+        .args(["doctor", "--output", human_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert!(output.stdout.is_empty(), "stdout must stay empty");
+    assert_eq!(std::fs::read(&human_path).unwrap(), expected_human.stdout);
+
+    let wasm = write_temp(&minimal_module(), ".wasm");
+    let wasm_path = wasm.path().to_str().unwrap().to_string();
+    let expected_sarif = binary()
+        .args(["inspect", &wasm_path, "--security", "--format", "sarif"])
+        .output()
+        .unwrap();
+    assert!(expected_sarif.status.success());
+    let output = binary()
+        .args([
+            "inspect",
+            &wasm_path,
+            "--security",
+            "--format",
+            "sarif",
+            "--output",
+            sarif_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert!(output.stdout.is_empty(), "stdout must stay empty");
+    let sarif = std::fs::read_to_string(&sarif_path).unwrap();
+    assert_eq!(sarif.as_bytes(), expected_sarif.stdout.as_slice());
+    let sarif_document: serde_json::Value = serde_json::from_str(&sarif).unwrap();
+    assert_eq!(sarif_document["version"], "2.1.0");
+
+    let leftovers = std::fs::read_dir(directory.path())
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| entry.file_name().to_string_lossy().contains(".tmp-"))
+        .count();
+    assert_eq!(leftovers, 0, "temporary files must be cleaned up");
+}
+
+#[test]
+fn output_keeps_existing_target_on_failure_and_leaves_stdout_empty() {
+    let directory = tempfile::tempdir().unwrap();
+    let target = directory.path().join("report.json");
+    std::fs::write(&target, b"existing report").unwrap();
+
+    let output = binary()
+        .args([
+            "inspect",
+            "definitely-missing.wasm",
+            "--json",
+            "--output",
+            target.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(3));
+    assert!(output.stdout.is_empty(), "stdout must stay empty");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("\"kind\":\"error\""), "{stderr}");
+    assert_eq!(std::fs::read(&target).unwrap(), b"existing report");
+
+    let leftovers = std::fs::read_dir(directory.path())
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| entry.file_name().to_string_lossy().contains(".tmp-"))
+        .count();
+    assert_eq!(leftovers, 0, "temporary files must be cleaned up");
+}
+
+#[test]
+fn output_rejects_directories() {
+    let directory = tempfile::tempdir().unwrap();
+    let output = binary()
+        .args([
+            "doctor",
+            "--json",
+            "--output",
+            directory.path().to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(3));
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("is a directory"), "{stderr}");
+    assert!(directory.path().is_dir());
+
+    let missing_parent = directory.path().join("missing").join("report.json");
+    let output = binary()
+        .args([
+            "doctor",
+            "--json",
+            "--output",
+            missing_parent.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(3));
+    assert!(output.stdout.is_empty());
+    assert!(!missing_parent.exists());
 }

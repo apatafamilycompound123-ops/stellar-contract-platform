@@ -99,6 +99,44 @@ audit:
 - Every id must appear in the rule table and in the crate's `RULE_IDS` registry.
   An unknown id is a configuration error, not a silently ignored rule.
 
+### CLI rule filters
+
+`inspect --security` accepts repeatable `--rule <ID>` and `--ignore-rule <ID>`
+flags to select rules directly:
+
+```sh
+stellar-contract-platform inspect contract.wasm --security --rule spec.error --rule artifact.no-code
+stellar-contract-platform inspect contract.wasm --security --ignore-rule artifact.no-code
+stellar-contract-platform inspect contract.wasm --security --rule spec.error --ignore-rule artifact.no-code
+```
+
+Precedence, highest first:
+
+1. `--rule` is an include allow-list. When at least one `--rule` is given it
+   overrides `audit.enabled` from the configuration file; experimental rules
+   may be selected explicitly.
+2. Without `--rule`, `audit.enabled` applies, or every non-experimental rule
+   when that field is absent.
+3. `--ignore-rule` removes rules from the resulting set (`audit.enabled` or the
+   default rule set). An id may not appear in both `--rule` and
+   `--ignore-rule`; that conflict is rejected.
+4. `audit.severity` overrides still apply to the rules that remain.
+
+Validation is strict and errors exit with code `2`:
+
+- every id in `--rule` and `--ignore-rule` must be registered; an unknown id is
+  rejected with the list of valid ids and a pointer to `audit rules`;
+- an id may not appear in both `--rule` and `--ignore-rule`;
+- a non-empty filter that leaves no effective rules (for example ignoring every
+  rule in the set) is rejected.
+
+When either filter is used, the JSON report records the effective filter under
+`data.audit.rule_filter` as `include`, `ignore`, and `effective` arrays (sorted
+and deduplicated), so a run can be reproduced. SARIF output carries the same
+metadata in `runs[0].properties.rule_filter` and only contains findings and rule
+descriptors for the filtered result. Without filters, existing behavior and
+output are unchanged.
+
 ### Baseline suppressions
 
 Accepted findings can be hidden with `inspect --security --baseline <FILE>`
@@ -221,6 +259,8 @@ document for code-scanning dashboards:
 - `results` carry `ruleId`, `level`, `message.text`, and a `locations` entry
   with the finding path when one is recorded.
 - Rules and results are sorted, so the same report produces the same document.
+- When rule filters are used, `runs[0].properties.rule_filter` records the
+  effective filter metadata and only filtered findings are emitted.
 
 The document is not a report envelope, so there is no `docs/schemas` JSON
 Schema for it; the structural test in `observatory-audit` validates the SARIF

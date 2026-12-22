@@ -21,6 +21,17 @@
           "minimum": 0,
           "description": "Findings hidden by a baseline suppression. Omitted when zero."
         },
+        "rule_filter": {
+          "type": "object",
+          "description": "Effective CLI rule filter recorded when --rule or --ignore-rule is used.",
+          "additionalProperties": false,
+          "required": ["include", "ignore", "effective"],
+          "properties": {
+            "include": { "type": "array", "items": { "type": "string" } },
+            "ignore": { "type": "array", "items": { "type": "string" } },
+            "effective": { "type": "array", "items": { "type": "string" } }
+          }
+        },
         "findings": {
           "type": "array",
           "items": { "$ref": "#/$defs/finding" }

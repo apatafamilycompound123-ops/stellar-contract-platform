@@ -351,6 +351,29 @@ returns one job. States are `queued`, `running`, `succeeded`, `failed`, and
 `cancelled`. Concurrency is bounded and failures are recorded and retried up
 to `max_attempts`.
 
+The default queue is in memory. Set `api.job_store_path` (or construct
+`JobQueue::open` / `Api::with_stores_and_jobs`) to opt into durable
+persistence. Job metadata, attempts, errors, and results are written to a
+versioned (`JOB_STORE_VERSION = 1`) JSON snapshot via an atomic temporary file
+and rename on every state transition. Ids remain unique across restarts
+because the next-id counter is persisted and reconciled with the highest
+existing id.
+
+Recovery and retention policy:
+
+- A job left `running` by a crash/restart is requeued when
+  `attempts < max_attempts` with error `interrupted by restart`; the next start
+  consumes another attempt. If `attempts == max_attempts` it is marked `failed`
+  with the same error and its last start (or creation) timestamp as
+  `finished_at`, so `max_attempts` is never exceeded.
+- At most `MAX_JOBS` (`10000`) jobs are retained. If a loaded store exceeds the
+  cap, the newest jobs by id are kept and the oldest are pruned. Completed,
+  failed, and cancelled jobs remain queryable until pruned by that cap; there is
+  no time-based expiry.
+- A corrupt store (invalid JSON, unsupported version, invalid or duplicate
+  records) is quarantined beside the configured path as `<path>.corrupt` (with
+  a numeric suffix if needed) and the queue starts empty instead of panicking.
+
 ### `POST /api/v1/jobs/cancel`
 Body `{ "id": "job-..." }`. Only queued jobs can be cancelled; anything else
 returns a structured `400`.
@@ -362,6 +385,14 @@ Requires `manage_keys` (admin). Returns structured audit events with
 redacted with the standard secret-redaction pass, so they contain no secrets;
 key ids, job ids, and paths remain readable. The log itself is built to carry
 no secrets, and secrets and plaintext keys are never recorded.
+
+By default the log is an in-memory ring buffer capped at 1024 events. Set
+`api.audit_log.path` to enable opt-in durable persistence: redacted events are
+appended as JSON lines with rotation by `api.audit_log.max_file_bytes` or
+`api.audit_log.max_file_events`, retaining at most
+`api.audit_log.retained_files` files (including the active file). Persisted
+events are reloaded on startup. An invalid or unwritable path fails startup
+with an explicit error. See [configuration.md](configuration.md#audit-log-persistence).
 ### Webhook subscriptions
 
 Webhook registration requires `manage_webhooks` (the `maintainer` or `admin`
@@ -550,6 +581,8 @@ Typed Rust, Go, TypeScript, and Python clients live under
 - Deployment/verification endpoints over live RPC (blocked on the live
   transport, issue #13). `POST /api/v1/contracts/verify` is available with an
   offline fixture only.
-- Persistence of users, jobs, or audit events across restarts. Webhooks and
-  API keys can be persisted with `api.webhook_store_path` and
-  `api.key_store_path`; both default to in-memory stores.
+- Persistence of users across restarts. API keys, webhook subscriptions,
+  background jobs, and audit events have opt-in file-backed stores
+  (`FileKeyStore` / `api.key_store_path`, `api.webhook_store_path` /
+  `WebhookStore::open`, `api.job_store_path` / `JobQueue::open`, and
+  `api.audit_log.path`); the defaults remain in memory.

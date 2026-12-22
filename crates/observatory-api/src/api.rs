@@ -9,7 +9,6 @@ use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::RwLock;
 
-use observatory_core::error::redact_secrets;
 use observatory_core::hash::sha256_hex;
 use observatory_core::{
     Network, ObservatoryError, Result as CoreResult, SCHEMA_VERSION, TOOL_NAME,
@@ -210,19 +209,80 @@ impl Api {
     /// Create an API backed by explicit key and webhook stores.
     ///
     /// Use [`observatory_platform::WebhookStore::open`] to persist webhook
-    /// subscriptions across restarts.
+    /// subscriptions across restarts. If durable audit logging is configured,
+    /// an audit log startup failure panics with a clear message; prefer
+    /// [`Api::open`] when configuration errors must be handled gracefully.
+    /// When [`PlatformConfig::job_store_path`](observatory_platform::PlatformConfig)
+    /// is set, the job queue is opened from that file as well; otherwise it
+    /// stays in memory.
     #[must_use]
     pub fn with_stores(
         config: PlatformConfig,
         keys: Box<dyn KeyStore>,
         webhooks: WebhookStore,
     ) -> Self {
+        Self::open(config, keys, webhooks)
+            .unwrap_or_else(|error| panic!("cannot initialize API audit log: {error}"))
+    }
+
+    /// Create an API backed by explicit key and webhook stores, returning a
+    /// clear error if the configured audit log cannot be opened.
+    ///
+    /// When `config.audit_log.path` is configured, existing events are loaded
+    /// so they survive restarts. With no path configured the audit log remains
+    /// in memory. When `config.job_store_path` is configured, persisted jobs
+    /// are loaded as well, falling back to an in-memory queue on read errors.
+    pub fn open(
+        config: PlatformConfig,
+        keys: Box<dyn KeyStore>,
+        webhooks: WebhookStore,
+    ) -> CoreResult<Self> {
+        let audit = AuditLog::open(&config.audit_log)?;
+        let jobs = Self::open_jobs(&config);
+        Ok(Self::from_parts(config, keys, webhooks, jobs, audit))
+    }
+
+    fn open_jobs(config: &PlatformConfig) -> JobQueue {
+        match &config.job_store_path {
+            Some(path) => JobQueue::open(2, path).unwrap_or_else(|error| {
+                tracing::error!(
+                    %error,
+                    path = %path.display(),
+                    "cannot open job store; falling back to in-memory queue"
+                );
+                JobQueue::new(2)
+            }),
+            None => JobQueue::new(2),
+        }
+    }
+
+    /// Create an API backed by explicit key, webhook, and job stores.
+    ///
+    /// Use [`observatory_platform::JobQueue::open`] to persist job metadata
+    /// and results across restarts.
+    #[must_use]
+    pub fn with_stores_and_jobs(
+        config: PlatformConfig,
+        keys: Box<dyn KeyStore>,
+        webhooks: WebhookStore,
+        jobs: JobQueue,
+    ) -> Self {
+        Self::from_parts(config, keys, webhooks, jobs, AuditLog::default())
+    }
+
+    fn from_parts(
+        config: PlatformConfig,
+        keys: Box<dyn KeyStore>,
+        webhooks: WebhookStore,
+        jobs: JobQueue,
+        audit: AuditLog,
+    ) -> Self {
         let limiter = RateLimiter::new(config.rate_limit);
         Api {
             observatory: Observatory::new(),
             keys: RwLock::new(keys),
-            audit: RwLock::new(AuditLog::default()),
-            jobs: RwLock::new(JobQueue::new(2)),
+            audit: RwLock::new(audit),
+            jobs: RwLock::new(jobs),
             webhooks: RwLock::new(webhooks),
             limiter,
             config,
@@ -245,14 +305,7 @@ impl Api {
     fn redacted_audit_events(&self) -> Vec<AuditEvent> {
         self.audit_events()
             .into_iter()
-            .map(|mut event| {
-                event.actor = event.actor.map(|value| redact_secrets(&value));
-                event.action = redact_secrets(&event.action);
-                event.resource = redact_secrets(&event.resource);
-                event.outcome = redact_secrets(&event.outcome);
-                event.request_id = event.request_id.map(|value| redact_secrets(&value));
-                event
-            })
+            .map(|event| event.redacted())
             .collect()
     }
 
@@ -265,12 +318,16 @@ impl Api {
         request_id: Option<String>,
         timestamp: u64,
     ) {
-        self.audit
+        let result = self
+            .audit
             .write()
             .expect("audit log poisoned")
-            .record(AuditEvent::new(
+            .try_record(AuditEvent::new(
                 timestamp, actor, action, resource, outcome, request_id,
             ));
+        if let Err(error) = result {
+            tracing::error!(action, error = %error, "failed to persist audit event");
+        }
     }
 
     /// The active configuration.
@@ -2693,6 +2750,111 @@ mod tests {
         let listed_body = String::from_utf8_lossy(&listed.body);
         assert!(listed_body.contains(&id));
         assert!(!listed_body.contains(&secret));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn disk_backed_audit_events_survive_api_restart_and_fail_clearly() {
+        let dir =
+            std::env::temp_dir().join(format!("observatory-api-audit-{}", std::process::id()));
+        let path = dir.join("audit.jsonl");
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = PlatformConfig {
+            audit_log: observatory_platform::AuditLogConfig {
+                path: Some(path.clone()),
+                max_file_bytes: 4096,
+                max_file_events: 2,
+                retained_files: 2,
+            },
+            ..PlatformConfig::default()
+        };
+
+        {
+            let api = Api::open(
+                config.clone(),
+                Box::new(ApiKeyStore::new()),
+                WebhookStore::new(),
+            )
+            .unwrap();
+            let _ = api.generate_key(Role::Admin, "admin").unwrap();
+            let _ = api.generate_key(Role::Viewer, "viewer").unwrap();
+            let _ = api.generate_key(Role::Developer, "dev").unwrap();
+        }
+
+        let api = Api::open(config, Box::new(ApiKeyStore::new()), WebhookStore::new()).unwrap();
+        let events = api.audit_events();
+        assert!(events.len() >= 2, "persisted events must survive restart");
+        assert!(events.iter().all(|event| event.action == "key.create"));
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("key.create"));
+
+        let bad_config = PlatformConfig {
+            audit_log: observatory_platform::AuditLogConfig {
+                path: Some(dir.clone()),
+                ..observatory_platform::AuditLogConfig::default()
+            },
+            ..PlatformConfig::default()
+        };
+        let error = Api::open(
+            bad_config,
+            Box::new(ApiKeyStore::new()),
+            WebhookStore::new(),
+        )
+        .err()
+        .expect("a directory path must fail startup");
+        assert!(error.to_string().contains("audit log"), "{error}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn disk_backed_jobs_survive_api_restart() {
+        let dir = std::env::temp_dir().join(format!("observatory-api-jobs-{}", std::process::id()));
+        let path = dir.join("jobs.json");
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = PlatformConfig {
+            job_store_path: Some(path.clone()),
+            ..PlatformConfig::default()
+        };
+
+        let id = {
+            let api = Api::new(config.clone());
+            let key = api.generate_key(Role::Maintainer, "jobs").unwrap();
+            let create = with_key(
+                post(
+                    "/api/v1/jobs",
+                    serde_json::json!({ "kind": "analysis", "idempotency_key": "k1" }),
+                ),
+                &key,
+            );
+            let response = api.handle(&create, "ip", 1);
+            assert_eq!(response.status, 201);
+            let body: Value = serde_json::from_slice(&response.body).unwrap();
+            body["data"]["id"].as_str().unwrap().to_string()
+        };
+
+        let api = Api::new(config.clone());
+        let key = api.generate_key(Role::Maintainer, "jobs").unwrap();
+        let get = with_key(get_query("/api/v1/jobs", &format!("id={id}")), &key);
+        let got = api.handle(&get, "ip", 2);
+        assert_eq!(got.status, 200);
+        let body = String::from_utf8_lossy(&got.body);
+        assert!(body.contains("\"queued\""));
+        let cancel = with_key(
+            post("/api/v1/jobs/cancel", serde_json::json!({ "id": id })),
+            &key,
+        );
+        assert_eq!(api.handle(&cancel, "ip", 3).status, 200);
+
+        let api = Api::new(config);
+        let key = api.generate_key(Role::Maintainer, "jobs").unwrap();
+        let get = with_key(get_query("/api/v1/jobs", &format!("id={id}")), &key);
+        let got = api.handle(&get, "ip", 4);
+        assert_eq!(got.status, 200);
+        let body = String::from_utf8_lossy(&got.body);
+        assert!(body.contains("\"cancelled\""));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

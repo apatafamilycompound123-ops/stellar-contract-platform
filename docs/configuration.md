@@ -154,6 +154,24 @@ limit = 10
 window_secs = 60
 ```
 
+## Audit log persistence
+
+Audit events are in memory by default. To keep them across restarts, configure
+a file path and rotation limits:
+
+```yaml
+api:
+  audit_log:
+    path: var/audit/events.jsonl
+    max_file_bytes: 1048576   # default
+    max_file_events: 10000    # default
+    retained_files: 5         # default, includes the active file
+```
+
+Events are redacted before being appended as JSON lines. The active file is
+`path`; rotated files are `path.1`, `path.2`, and so on, bounded by
+`retained_files`. Existing retained files are loaded at startup.
+
 ## What the file affects
 
 | Field | Effect |
@@ -166,6 +184,10 @@ window_secs = 60
 | `api.cors` | Cross-origin allow-list for `api serve`; empty denies all origins. |
 | `api.trusted_proxies.cidrs` | IP addresses or CIDR ranges of reverse proxies whose `X-Forwarded-For` header is trusted. Empty by default: forwarding headers are ignored and the socket peer address is used. Only used for diagnostics and rate-limit keys, never authorization. |
 | `api.security_headers` | Defensive response headers. Defaults are enabled: `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, and `Cache-Control: no-store`. `enabled: false` disables all of them, `disabled` omits named defaults, and `headers` adds or overrides headers from the allowed defensive set (`X-Content-Type-Options`, `Referrer-Policy`, `Cache-Control`, `X-Frame-Options`, `Content-Security-Policy`, `Permissions-Policy`, `Strict-Transport-Security`, `Cross-Origin-Opener-Policy`, `Cross-Origin-Resource-Policy`). |
+| `api.audit_log.path` | Optional file path for durable audit-event persistence; absent keeps the in-memory ring buffer. |
+| `api.audit_log.max_file_bytes` | Rotate the active audit file before an append would exceed this many bytes; defaults to 1048576. |
+| `api.audit_log.max_file_events` | Rotate the active audit file at this many events; defaults to 10000. |
+| `api.audit_log.retained_files` | Total number of audit files kept, including the active file; defaults to 5. |
 | `audit.enabled` | Rule allow-list for `inspect --security`; defaults to every non-experimental rule. |
 | `audit.severity` | Per-rule `WARN`/`ERROR` overrides for `inspect --security`. |
 | `rpc.endpoint` | Default endpoint for `deployment inspect`, `verify artifact`, `verify interface`, and `events` live RPC when neither `--rpc-url` nor a profile overrides it (requires a CLI built with `--features live`; otherwise fixtures are required). |
@@ -212,6 +234,12 @@ Everything is validated while the file is parsed, before any command runs.
   emitted once each: configured values override defaults, and existing CORS
   headers are preserved without duplication. Security headers apply to every
   API response, including errors and CORS preflight (`OPTIONS`) responses.
+- `api.audit_log` rotation limits must all be greater than zero, and a
+  configured path must name a file. At startup the file must be readable,
+  valid JSON lines, and writable; invalid or unwritable paths fail startup
+  with a clear error instead of dropping events. Persisted events use the same
+  secret-redaction pass as the audit API, and rotated files are bounded to
+  `api.audit_log.retained_files`.
 - An `api.route_limits` key that does not match a known API route is an error
   naming every unknown key and listing the valid routes. Accepted key forms are
   `/api/v1/<route>`, `/<route>`, and `<route>`; the `/api/v1` prefix and leading

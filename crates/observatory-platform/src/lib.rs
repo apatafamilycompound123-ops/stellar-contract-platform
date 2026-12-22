@@ -22,18 +22,21 @@ pub mod store;
 pub mod webhook;
 pub mod webhook_delivery;
 
-pub use audit::{AuditEvent, AuditLog};
+pub use audit::{
+    AuditEvent, AuditLog, AuditSink, FileAuditSink, MemoryAuditSink, DEFAULT_AUDIT_MAX_FILE_BYTES,
+    DEFAULT_AUDIT_MAX_FILE_EVENTS, DEFAULT_AUDIT_RETAINED_FILES,
+};
 pub use auth::{
     current_unix_secs, ApiKeyRecord, ApiKeyStore, AuthenticationFailure, KeyStore, Principal,
     LAST_USED_PERSIST_INTERVAL_SECS,
 };
 pub use config::{
     canonical_security_header_name, is_known_api_route_key, normalize_api_route_key,
-    validate_api_route_keys, AuditConfig, CorsConfig, IpCidr, NetworkProfile, PlatformConfig,
-    SecurityHeadersConfig, TrustedProxyConfig, ALLOWED_SECURITY_HEADER_NAMES, API_PREFIX,
-    API_ROUTES, DEFAULT_SECURITY_HEADERS, ERRORS_PATH, METRICS_PATH,
+    validate_api_route_keys, AuditConfig, AuditLogConfig, CorsConfig, IpCidr, NetworkProfile,
+    PlatformConfig, SecurityHeadersConfig, TrustedProxyConfig, ALLOWED_SECURITY_HEADER_NAMES,
+    API_PREFIX, API_ROUTES, DEFAULT_SECURITY_HEADERS, ERRORS_PATH, METRICS_PATH,
 };
-pub use jobs::{Job, JobQueue, JobState};
+pub use jobs::{Job, JobQueue, JobState, INTERRUPTED_ERROR, JOB_STORE_VERSION};
 pub use observatory_compat::CompatibilityPolicy;
 pub use policy::{load_policy, parse_policy};
 pub use project::{process_env_overrides, ConfigFormat, ProjectConfig, ResolvedConfig};
