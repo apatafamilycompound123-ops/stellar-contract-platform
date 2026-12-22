@@ -247,6 +247,8 @@ pub struct NetworkContract {
     pub contract_id: Option<String>,
     /// The deployed WASM hash (hex), when known.
     pub wasm_hash: Option<String>,
+    /// Live-until ledger sequence of the contract instance, when supplied by RPC.
+    pub live_until_ledger_seq: Option<u32>,
     /// Canonical fingerprint of the interface, when known.
     pub interface_sha256: Option<String>,
     /// Consistency check between the deployed hash and fetched code, when known.
@@ -309,6 +311,7 @@ pub fn network_contract_from_wasm(
         network: network.into(),
         contract_id: contract_id.map(str::to_string),
         wasm_hash: Some(observatory_wasm::artifact_fingerprint(wasm)),
+        live_until_ledger_seq: None,
         interface_sha256,
         executable_hash_check: None,
         interface,
@@ -329,6 +332,7 @@ pub fn network_contract_from_rpc<T: Transport>(
         network: network.clone(),
         contract_id: Some(contract_id.to_string()),
         wasm_hash: info.wasm_hash.clone(),
+        live_until_ledger_seq: info.live_until_ledger_seq,
         interface_sha256: None,
         executable_hash_check: None,
         interface: None,
@@ -378,6 +382,30 @@ pub fn compare_networks(left: NetworkContract, right: NetworkContract) -> Networ
         interface,
         interface_diff,
     }
+}
+
+/// Render a deterministic Markdown summary suitable for pull-request comments.
+#[must_use]
+pub fn render_markdown(comparison: &NetworkComparison) -> String {
+    let value = |value: Option<&str>| value.unwrap_or("unknown");
+    let verdict = |value: ComparisonVerdict| match value {
+        ComparisonVerdict::Match => "match",
+        ComparisonVerdict::Mismatch => "mismatch",
+        ComparisonVerdict::Unknown => "unknown",
+    };
+    format!(
+        "## Deployment comparison\n\n| Field | {} | {} | Verdict |\n| --- | --- | --- | --- |\n| WASM hash | `{}` | `{}` | **{}** |\n| Interface SHA-256 | `{}` | `{}` | **{}** |\n| Live-until ledger | `{}` | `{}` | — |\n",
+        comparison.left.network,
+        comparison.right.network,
+        value(comparison.left.wasm_hash.as_deref()),
+        value(comparison.right.wasm_hash.as_deref()),
+        verdict(comparison.hash),
+        value(comparison.left.interface_sha256.as_deref()),
+        value(comparison.right.interface_sha256.as_deref()),
+        verdict(comparison.interface),
+        comparison.left.live_until_ledger_seq.map_or_else(|| "unknown".to_string(), |v| v.to_string()),
+        comparison.right.live_until_ledger_seq.map_or_else(|| "unknown".to_string(), |v| v.to_string()),
+    )
 }
 
 fn verdict(left: Option<&str>, right: Option<&str>) -> ComparisonVerdict {
@@ -1744,6 +1772,7 @@ mod tests {
             network: "mainnet".to_string(),
             contract_id: None,
             wasm_hash: None,
+            live_until_ledger_seq: None,
             interface_sha256: None,
             executable_hash_check: None,
             interface: None,

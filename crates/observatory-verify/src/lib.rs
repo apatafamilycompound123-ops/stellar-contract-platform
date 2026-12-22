@@ -129,26 +129,37 @@ impl BuildMetadata {
     /// Returns `None` when no such key is present: absence of dependency data is
     /// reported as unavailable, never as an empty dependency list. The `dep:`
     /// namespace is an Observatory convention, not an upstream Stellar standard;
-    /// keys outside it are left in `entries` verbatim and are never interpreted
-    /// as dependencies.
+    /// `dep:<name>:license` carries optional license metadata and other keys are
+    /// left in `entries` verbatim.
     #[must_use]
     pub fn dependencies(&self) -> Option<Vec<DependencyEntry>> {
-        let mut dependencies: Vec<DependencyEntry> = self
-            .entries
-            .iter()
-            .filter_map(|(key, value)| {
-                let name = key.strip_prefix(Self::DEPENDENCY_PREFIX)?;
-                Some(DependencyEntry {
-                    name: name.to_string(),
-                    version: (!value.is_empty()).then(|| value.clone()),
-                })
-            })
-            .collect();
+        let mut dependencies = BTreeMap::<String, DependencyEntry>::new();
+        for (key, value) in &self.entries {
+            let Some(remainder) = key.strip_prefix(Self::DEPENDENCY_PREFIX) else {
+                continue;
+            };
+            let (name, is_license) = match remainder.strip_suffix(":license") {
+                Some(name) => (name, true),
+                None => (remainder, false),
+            };
+            let dependency =
+                dependencies
+                    .entry(name.to_string())
+                    .or_insert_with(|| DependencyEntry {
+                        name: name.to_string(),
+                        version: None,
+                        license_expression: None,
+                    });
+            if is_license {
+                dependency.license_expression = (!value.trim().is_empty()).then(|| value.clone());
+            } else {
+                dependency.version = (!value.is_empty()).then(|| value.clone());
+            }
+        }
         if dependencies.is_empty() {
             return None;
         }
-        dependencies.sort_by(|left, right| left.name.cmp(&right.name));
-        Some(dependencies)
+        Some(dependencies.into_values().collect())
     }
 
     /// Parse a metadata document from JSON (`{ "key": "value", ... }`).
@@ -174,6 +185,9 @@ pub struct DependencyEntry {
     pub name: String,
     /// Version string taken from the value, or `null` when the value was empty.
     pub version: Option<String>,
+    /// Optional SPDX license expression from `dep:<name>:license`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub license_expression: Option<String>,
 }
 
 /// The outcome of comparing dependency metadata across two artifacts.
@@ -196,6 +210,17 @@ pub struct DependencyDifference {
     /// Version on the left, if present.
     pub left: Option<String>,
     /// Version on the right, if present.
+    pub right: Option<String>,
+    /// License difference, when the dependency version is unchanged but its
+    /// license metadata differs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub license_expression: Option<LicenseExpressionDifference>,
+}
+
+/// License expressions recorded on each side of a dependency comparison.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LicenseExpressionDifference {
+    pub left: Option<String>,
     pub right: Option<String>,
 }
 
@@ -860,13 +885,25 @@ pub fn compare_dependencies(left: &BuildMetadata, right: &BuildMetadata) -> Depe
 
     let mut differences = Vec::new();
     for name in &names {
-        let l = dependency_version(&left, name);
-        let r = dependency_version(&right, name);
-        if l != r {
+        let left_dependency = find_dependency(&left, name);
+        let right_dependency = find_dependency(&right, name);
+        let l = left_dependency.and_then(|dependency| dependency.version.as_ref());
+        let r = right_dependency.and_then(|dependency| dependency.version.as_ref());
+        let left_license =
+            left_dependency.and_then(|dependency| dependency.license_expression.as_ref());
+        let right_license =
+            right_dependency.and_then(|dependency| dependency.license_expression.as_ref());
+        if l != r || left_license != right_license {
             differences.push(DependencyDifference {
                 name: (*name).to_string(),
-                left: l,
-                right: r,
+                left: l.cloned(),
+                right: r.cloned(),
+                license_expression: (left_license != right_license).then(|| {
+                    LicenseExpressionDifference {
+                        left: left_license.cloned(),
+                        right: right_license.cloned(),
+                    }
+                }),
             });
         }
     }
@@ -892,11 +929,13 @@ pub fn compare_dependencies(left: &BuildMetadata, right: &BuildMetadata) -> Depe
     }
 }
 
-fn dependency_version(dependencies: &[DependencyEntry], name: &str) -> Option<String> {
+fn find_dependency<'a>(
+    dependencies: &'a [DependencyEntry],
+    name: &str,
+) -> Option<&'a DependencyEntry> {
     dependencies
         .iter()
         .find(|dependency| dependency.name == name)
-        .and_then(|dependency| dependency.version.clone())
 }
 
 fn unavailable_dependency_comparison(detail: &str) -> DependencyComparison {
@@ -1605,6 +1644,7 @@ mod tests {
     fn parses_dependency_entries_and_preserves_other_keys() {
         let metadata = BuildMetadata::from_json(&json!({
             "dep:serde": "1.0.200",
+            "dep:serde:license": "MIT OR Apache-2.0",
             "dep:soroban-sdk": "22.0.0#abc123",
             "dep:empty": "",
             "rsver": "1.85.0",
@@ -1622,12 +1662,40 @@ mod tests {
         );
         assert_eq!(dependencies[0].version, None);
         assert_eq!(dependencies[1].version.as_deref(), Some("1.0.200"));
+        assert_eq!(
+            dependencies[1].license_expression.as_deref(),
+            Some("MIT OR Apache-2.0")
+        );
         assert_eq!(dependencies[2].version.as_deref(), Some("22.0.0#abc123"));
         assert_eq!(metadata.get("rsver"), Some("1.85.0"));
         assert_eq!(metadata.get("custom"), Some("kept"));
 
         let without = BuildMetadata::from_json(&json!({ "rsver": "1.85.0" })).unwrap();
         assert!(without.dependencies().is_none());
+    }
+
+    #[test]
+    fn compares_dependency_licenses_when_versions_are_unchanged() {
+        let left = BuildMetadata::from_json(&json!({
+            "dep:serde": "1.0.200",
+            "dep:serde:license": "MIT"
+        }))
+        .unwrap();
+        let right = BuildMetadata::from_json(&json!({
+            "dep:serde": "1.0.200",
+            "dep:serde:license": "Apache-2.0"
+        }))
+        .unwrap();
+
+        let comparison = compare_dependencies(&left, &right);
+        assert_eq!(comparison.state, DependencyComparisonState::Mismatch);
+        assert_eq!(comparison.differences.len(), 1);
+        let license = comparison.differences[0]
+            .license_expression
+            .as_ref()
+            .unwrap();
+        assert_eq!(license.left.as_deref(), Some("MIT"));
+        assert_eq!(license.right.as_deref(), Some("Apache-2.0"));
     }
 
     #[test]
