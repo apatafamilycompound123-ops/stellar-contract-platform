@@ -135,7 +135,7 @@ fn shuffle(rng: &mut Rng, entries: &mut [ScSpecEntry]) {
 
 /// Return the canonical interface for `entries`.
 fn canonical(entries: &[ScSpecEntry]) -> ContractInterface {
-    ContractInterface::from_spec(normalize(entries.to_vec()))
+    ContractInterface::from_spec(normalize(entries.to_vec())).expect("valid spec")
 }
 
 fn check(entries: &[ScSpecEntry], permutation_seed: u64) -> Result<(), String> {
@@ -149,7 +149,7 @@ fn check(entries: &[ScSpecEntry], permutation_seed: u64) -> Result<(), String> {
     }
 
     let mut once = original.clone();
-    once.canonicalize();
+    once.canonicalize().expect("valid spec");
     if once != original {
         return Err("canonicalize was not idempotent".to_string());
     }

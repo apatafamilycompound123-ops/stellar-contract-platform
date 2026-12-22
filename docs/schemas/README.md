@@ -26,6 +26,13 @@ produced by `observatory_interface::ContractInterface::canonical_json()`. Its
 tests in `crates/observatory-interface` assert the two stay in sync and reject a
 mismatched version.
 
+The versioned spec JSON input accepted by
+`observatory_interface::ContractInterface::from_spec_json` uses the same
+`functions`, `structs`, `unions`, `enums`, `error_enums`, and `events` shape
+with a required `"schema_version": "1.0"`; see
+[interface-diff.md](../interface-diff.md#canonical-interface-from-spec-json).
+It is validated with strict unknown-field rejection and JSON-path errors.
+
 ## CLI access
 
 Every report schema is bundled into `stellar-contract-platform` at compile

@@ -1849,7 +1849,7 @@ mod tests {
     use stellar_xdr::{ScSpecEntry, ScSpecEventParamLocationV0, ScSpecTypeDef};
 
     fn interface(entries: Vec<ScSpecEntry>) -> ContractInterface {
-        ContractInterface::from_spec(normalize(entries))
+        ContractInterface::from_spec(normalize(entries)).expect("valid spec")
     }
 
     /// Well-formed interfaces that must stay free of audit findings.

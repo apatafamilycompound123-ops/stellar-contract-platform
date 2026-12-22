@@ -87,7 +87,7 @@ impl AuditEvent {
 }
 
 /// Durable storage behind an [`AuditLog`].
-pub trait AuditSink: std::fmt::Debug {
+pub trait AuditSink: std::fmt::Debug + Send + Sync {
     /// Load previously persisted events, oldest first.
     fn load(&mut self) -> Result<Vec<AuditEvent>> {
         Ok(Vec::new())

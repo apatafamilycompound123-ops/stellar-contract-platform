@@ -4,11 +4,15 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+/// Schema version of the versioned JSON specification input.
+pub const SPEC_JSON_SCHEMA_VERSION: &str = "1.0";
+
 /// A normalized Soroban contract specification type.
 ///
 /// This is intentionally independent of any single XDR parser so downstream
 /// analysis does not depend on parser internals.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 #[serde(rename_all = "snake_case")]
 pub enum SpecType {
     /// The untyped `Val`.
@@ -87,7 +91,7 @@ impl SpecType {
     /// Nested generic containers are traversed depth-first in declaration
     /// order. Named type definitions are not expanded, so recursive or cyclic
     /// references between user-defined types cannot cause infinite recursion.
-    pub fn for_each_udt_reference(&self, visit: &mut impl FnMut(&str)) {
+    pub fn for_each_udt_reference<'a>(&'a self, visit: &mut impl FnMut(&'a str)) {
         match self {
             SpecType::Option(inner) | SpecType::Vec(inner) => {
                 inner.for_each_udt_reference(&mut *visit);
@@ -121,7 +125,7 @@ impl SpecType {
     /// Whether this type references a named user-defined type.
     #[must_use]
     pub fn references_udt(&self) -> bool {
-        self.udt_references().first().is_some()
+        !self.udt_references().is_empty()
     }
 }
 
@@ -169,6 +173,7 @@ impl fmt::Display for SpecType {
 
 /// A function input parameter.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SpecParam {
     /// Parameter name.
     pub name: String,
@@ -180,6 +185,7 @@ pub struct SpecParam {
 
 /// A contract function.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SpecFunction {
     /// Function name.
     pub name: String,
@@ -193,6 +199,7 @@ pub struct SpecFunction {
 
 /// A struct field.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SpecField {
     /// Field name.
     pub name: String,
@@ -204,6 +211,7 @@ pub struct SpecField {
 
 /// A user-defined struct.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SpecStruct {
     /// Type name.
     pub name: String,
@@ -215,6 +223,7 @@ pub struct SpecStruct {
 
 /// A union case. An empty `types` list denotes a void case.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SpecUnionCase {
     /// Case name.
     pub name: String,
@@ -226,6 +235,7 @@ pub struct SpecUnionCase {
 
 /// A user-defined union.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SpecUnion {
     /// Type name.
     pub name: String,
@@ -237,6 +247,7 @@ pub struct SpecUnion {
 
 /// A single enum case with its numeric value.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SpecEnumCase {
     /// Case name.
     pub name: String,
@@ -252,6 +263,7 @@ pub struct SpecEnumCase {
 
 /// A user-defined enum.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SpecEnum {
     /// Type name.
     pub name: String,
@@ -263,6 +275,7 @@ pub struct SpecEnum {
 
 /// A user-defined error enum.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SpecErrorEnum {
     /// Type name.
     pub name: String,
@@ -274,6 +287,7 @@ pub struct SpecErrorEnum {
 
 /// An event parameter.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SpecEventParam {
     /// Parameter name.
     pub name: String,
@@ -285,6 +299,7 @@ pub struct SpecEventParam {
 
 /// A declared contract event.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SpecEvent {
     /// Event name.
     pub name: String,

@@ -21,14 +21,11 @@ use stellar_xdr::{
 pub use model::{
     ContractSpec, SpecEnum, SpecEnumCase, SpecErrorEnum, SpecEvent, SpecEventParam, SpecField,
     SpecFunction, SpecParam, SpecStruct, SpecType, SpecUnion, SpecUnionCase,
+    SPEC_JSON_SCHEMA_VERSION,
 };
 pub use validate::{first_unknown_type_reference, validate_udt_references, SpecValidationError};
 
-/// Maximum byte length of a specification symbol or declared name.
-///
-/// Soroban specification names are XDR `SCSymbol` values, which are limited to
-/// 32 bytes.
-pub const MAX_SYMBOL_BYTES: usize = 32;
+pub use observatory_core::limits::MAX_SYMBOL_BYTES;
 
 /// Severity of a specification validation issue.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -238,6 +235,156 @@ pub fn parse_wasm(wasm: &[u8]) -> Result<ContractSpec> {
     parse(&section)
 }
 
+/// Entity kinds exposed by specification filters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SpecEntityKind {
+    /// Contract functions.
+    Function,
+    /// User-defined structs.
+    Struct,
+    /// User-defined enums.
+    Enum,
+    /// User-defined unions.
+    Union,
+    /// User-defined error enums.
+    ErrorEnum,
+    /// Contract events.
+    Event,
+}
+
+impl SpecEntityKind {
+    /// Every kind, in stable order.
+    pub const ALL: [SpecEntityKind; 6] = [
+        SpecEntityKind::Function,
+        SpecEntityKind::Struct,
+        SpecEntityKind::Enum,
+        SpecEntityKind::Union,
+        SpecEntityKind::ErrorEnum,
+        SpecEntityKind::Event,
+    ];
+
+    /// The stable command-line name.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SpecEntityKind::Function => "function",
+            SpecEntityKind::Struct => "struct",
+            SpecEntityKind::Enum => "enum",
+            SpecEntityKind::Union => "union",
+            SpecEntityKind::ErrorEnum => "error-enum",
+            SpecEntityKind::Event => "event",
+        }
+    }
+
+    /// Whether this kind is a user-defined type (struct, union, enum, or error
+    /// enum).
+    #[must_use]
+    pub fn is_type(self) -> bool {
+        matches!(
+            self,
+            SpecEntityKind::Struct
+                | SpecEntityKind::Union
+                | SpecEntityKind::Enum
+                | SpecEntityKind::ErrorEnum
+        )
+    }
+}
+
+impl std::str::FromStr for SpecEntityKind {
+    type Err = String;
+
+    fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
+        match value {
+            "function" => Ok(SpecEntityKind::Function),
+            "struct" => Ok(SpecEntityKind::Struct),
+            "enum" => Ok(SpecEntityKind::Enum),
+            "union" => Ok(SpecEntityKind::Union),
+            "error-enum" => Ok(SpecEntityKind::ErrorEnum),
+            "event" => Ok(SpecEntityKind::Event),
+            other => Err(format!(
+                "unknown kind `{other}`; expected function, struct, enum, union, error-enum, or event"
+            )),
+        }
+    }
+}
+
+impl std::fmt::Display for SpecEntityKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl ContractSpec {
+    /// Return a copy restricted by a case-insensitive name substring and/or an
+    /// entity kind.
+    #[must_use]
+    pub fn filtered(&self, search: Option<&str>, kind: Option<SpecEntityKind>) -> Self {
+        let query = search.map(str::to_lowercase);
+        let matches_name = |name: &str| {
+            query
+                .as_deref()
+                .is_none_or(|query| name.to_lowercase().contains(query))
+        };
+        let include = |entity_kind: SpecEntityKind| kind.is_none_or(|kind| kind == entity_kind);
+        ContractSpec {
+            functions: if include(SpecEntityKind::Function) {
+                self.functions
+                    .iter()
+                    .filter(|item| matches_name(&item.name))
+                    .cloned()
+                    .collect()
+            } else {
+                Vec::new()
+            },
+            structs: if include(SpecEntityKind::Struct) {
+                self.structs
+                    .iter()
+                    .filter(|item| matches_name(&item.name))
+                    .cloned()
+                    .collect()
+            } else {
+                Vec::new()
+            },
+            unions: if include(SpecEntityKind::Union) {
+                self.unions
+                    .iter()
+                    .filter(|item| matches_name(&item.name))
+                    .cloned()
+                    .collect()
+            } else {
+                Vec::new()
+            },
+            enums: if include(SpecEntityKind::Enum) {
+                self.enums
+                    .iter()
+                    .filter(|item| matches_name(&item.name))
+                    .cloned()
+                    .collect()
+            } else {
+                Vec::new()
+            },
+            error_enums: if include(SpecEntityKind::ErrorEnum) {
+                self.error_enums
+                    .iter()
+                    .filter(|item| matches_name(&item.name))
+                    .cloned()
+                    .collect()
+            } else {
+                Vec::new()
+            },
+            events: if include(SpecEntityKind::Event) {
+                self.events
+                    .iter()
+                    .filter(|item| matches_name(&item.name))
+                    .cloned()
+                    .collect()
+            } else {
+                Vec::new()
+            },
+        }
+    }
+}
+
 /// Validate a normalized specification and return any issues.
 #[must_use]
 pub fn validate(spec: &ContractSpec) -> Vec<SpecIssue> {
@@ -342,7 +489,7 @@ pub fn validate(spec: &ContractSpec) -> Vec<SpecIssue> {
 
 /// Report a name that exceeds the XDR `SCSymbol` length limit.
 fn check_name_length(issues: &mut Vec<SpecIssue>, kind: &str, name: &str) {
-    if name.len() > MAX_SYMBOL_BYTES {
+    if observatory_core::limits::validate_symbol_bytes(kind, name).is_err() {
         issues.push(SpecIssue {
             severity: SpecSeverity::Error,
             message: format!(

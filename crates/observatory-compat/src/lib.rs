@@ -464,7 +464,7 @@ mod tests {
     };
 
     fn interface(entries: Vec<ScSpecEntry>) -> ContractInterface {
-        ContractInterface::from_spec(normalize(entries))
+        ContractInterface::from_spec(normalize(entries)).expect("valid spec")
     }
 
     #[test]
@@ -711,7 +711,7 @@ mod tests {
     fn empty_baseline_is_unknown() {
         let new = interface(vec![spec_function("a", &[], None)]);
         let assessment = assess(
-            &ContractInterface::from_spec(Default::default()),
+            &ContractInterface::from_spec(Default::default()).expect("valid spec"),
             &new,
             CompatibilityPolicy::default(),
         );

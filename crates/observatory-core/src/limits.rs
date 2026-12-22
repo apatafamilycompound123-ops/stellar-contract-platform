@@ -17,6 +17,27 @@ pub const MAX_SPEC_SECTION_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum number of specification entries parsed from a single section.
 pub const MAX_SPEC_ENTRIES: usize = 100_000;
 
+/// Maximum byte length of a specification symbol or declared name.
+///
+/// Soroban specification names are XDR `SCSymbol` values, which are limited to
+/// 32 bytes.
+pub const MAX_SYMBOL_BYTES: usize = 32;
+
+/// Validate a specification symbol/name against [`MAX_SYMBOL_BYTES`].
+///
+/// `path` identifies the offending entity (for example `function.name`). The
+/// name is measured in UTF-8 bytes and is never echoed in the error, so
+/// unbounded input cannot inflate error output.
+pub fn validate_symbol_bytes(path: &str, name: &str) -> Result<()> {
+    if name.len() > MAX_SYMBOL_BYTES {
+        return Err(ObservatoryError::spec(format!(
+            "{path} is {} bytes, exceeding the {MAX_SYMBOL_BYTES} byte symbol limit",
+            name.len()
+        )));
+    }
+    Ok(())
+}
+
 /// Maximum number of events loaded from a single fixture.
 pub const MAX_EVENTS: usize = 100_000;
 

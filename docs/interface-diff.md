@@ -94,6 +94,69 @@ For example, a gate that fails on breaking changes:
 observatory diff old.json new.json --format json | jq -e '.data.summary.breaking == 0'
 ```
 
+## Allowlist for acknowledged changes
+
+`diff --allowlist <FILE>` accepts a versioned allowlist (`.json`, `.yml`/`.yaml`,
+or `.toml`) of changes that are already acknowledged. Matched changes are
+removed from the new-change counts and listed separately under
+`acknowledged_changes`; `summary.acknowledged` reports how many were excluded.
+Unlisted changes remain in `changes`, the severity counts, and the Markdown and
+human reports. `has_breaking_changes()` only considers unlisted changes.
+
+The file is validated (including schema version, unknown fields, selectors,
+reasons, and expiry dates against the current UTC date) before any WASM is
+loaded. Malformed or expired files fail as invalid input. An entry can match by
+exact fingerprint, change kind, entity path pattern (`*` matches any sequence of
+characters), or a combination of those selectors; at least one selector and a
+non-empty `reason` are required. `expires` is an inclusive `YYYY-MM-DD` date.
+
+```json
+{
+  "schema_version": "1.0",
+  "entries": [
+    {
+      "fingerprint": "5f2c...",
+      "reason": "known additive change tracked in APP-123",
+      "expires": "2027-01-01"
+    },
+    {
+      "kind": "function_added",
+      "path": "function::*",
+      "reason": "approved additive functions"
+    },
+    {
+      "path": "type::Legacy*",
+      "reason": "transitional compatibility shim"
+    }
+  ]
+}
+```
+
+The fingerprint is a SHA-256 over the change kind, path, detail, and old/new
+renderings. `kind` uses the same snake_case names as the change kinds above.
+JSON reports include `summary.acknowledged` and `acknowledged_changes`; human
+output prints an `acknowledged:` count and marks those lines with `=`, and
+Markdown adds an `## Acknowledged` section.
+
+## Canonical interface from spec JSON
+
+`ContractInterface::from_spec_json` builds the same canonical interface (and
+fingerprint) as XDR/WASM extraction without encoding XDR first. The input is a
+versioned JSON document whose `schema_version` is `"1.0"` and whose remaining
+fields match the canonical interface schema in
+[`docs/schemas/interface.schema.json`](schemas/interface.schema.json) (the
+normalized `ContractSpec` model: `functions`, `structs`, `unions`, `enums`,
+`error_enums`, `events`). All six arrays and `schema_version` are required.
+
+Unknown or missing fields are rejected with their JSON path (for example
+`$.functions[0].name` or `$.structs[0].fields[2].bogus`). Input bytes are bounded
+by `MAX_SPEC_SECTION_BYTES` and total entries by `MAX_SPEC_ENTRIES`. The result
+passes through the same canonicalization and validation as WASM extraction,
+including the 32-byte `SCSymbol` limit on function, type, parameter, field,
+case, event, topic, and event-parameter names. Oversized names fail with a
+typed spec error naming the entity path and byte length without echoing the
+name.
+
 ## Rename detection
 
 A rename is reported as a single `function_renamed` change only when it is

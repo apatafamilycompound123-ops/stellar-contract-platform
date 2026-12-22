@@ -40,7 +40,7 @@ fn interface() -> ContractInterface {
         ));
     }
     let spec = parse(&encode_spec_entries(&entries)).expect("generated spec must parse");
-    ContractInterface::from_spec(spec)
+    ContractInterface::from_spec(spec).expect("valid spec")
 }
 
 fn changed_interface(old: &ContractInterface) -> ContractInterface {

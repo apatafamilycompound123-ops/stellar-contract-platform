@@ -37,7 +37,7 @@ fn interface() -> ContractInterface {
         ));
     }
     let spec = parse(&encode_spec_entries(&entries)).expect("generated spec must parse");
-    ContractInterface::from_spec(spec)
+    ContractInterface::from_spec(spec).expect("valid spec")
 }
 
 fn bench_interface(c: &mut Criterion) {
@@ -54,7 +54,7 @@ fn bench_interface(c: &mut Criterion) {
     c.bench_function("interface/canonicalize/1500_entities", |b| {
         b.iter_batched(
             || unsorted.clone(),
-            |mut candidate| candidate.canonicalize(),
+            |mut candidate| candidate.canonicalize().expect("valid spec"),
             BatchSize::SmallInput,
         );
     });

@@ -26,6 +26,8 @@
 //! | Event definition changed | breaking |
 //! | Event documentation only | informational |
 
+use observatory_core::hash::sha256_hex;
+use observatory_core::{ObservatoryError, Result};
 use observatory_interface::ContractInterface;
 use observatory_spec::{SpecEvent, SpecFunction, SpecStruct, SpecType, SpecUnion};
 use serde::{Deserialize, Serialize};
@@ -151,6 +153,250 @@ pub struct Change {
     pub new: Option<String>,
 }
 
+impl Change {
+    /// Deterministic SHA-256 fingerprint of this change.
+    ///
+    /// Covers the kind, path, detail, and old/new renderings, so changing any
+    /// part of the change produces a different fingerprint.
+    #[must_use]
+    pub fn fingerprint(&self) -> String {
+        let payload = format!(
+            "{}\n{}\n{}\n{}\n{}",
+            self.kind.as_str(),
+            self.path,
+            self.detail,
+            self.old.as_deref().unwrap_or(""),
+            self.new.as_deref().unwrap_or("")
+        );
+        sha256_hex(payload.as_bytes())
+    }
+}
+
+/// Version of the versioned diff allowlist file format.
+pub const ALLOWLIST_SCHEMA_VERSION: &str = "1.0";
+
+/// A versioned allowlist of acknowledged interface changes.
+///
+/// Modeled on the audit suppression file: an array of entries, each stating a
+/// reason and an optional inclusive expiry date (`YYYY-MM-DD`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AllowlistFile {
+    /// Allowlist format version.
+    #[serde(default = "default_allowlist_schema_version")]
+    pub schema_version: String,
+    /// Acknowledged change selectors, in file order.
+    #[serde(
+        default,
+        alias = "allow",
+        alias = "allowlist",
+        alias = "changes",
+        alias = "allowlists"
+    )]
+    pub entries: Vec<AllowlistEntry>,
+}
+
+fn default_allowlist_schema_version() -> String {
+    ALLOWLIST_SCHEMA_VERSION.to_string()
+}
+
+impl Default for AllowlistFile {
+    fn default() -> Self {
+        Self {
+            schema_version: default_allowlist_schema_version(),
+            entries: Vec::new(),
+        }
+    }
+}
+
+/// One acknowledged change selector.
+///
+/// An entry matches a change when every selector it states matches: a
+/// fingerprint (exact), a change kind, or a path pattern (`*` matches any
+/// sequence of characters). At least one selector is required.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AllowlistEntry {
+    /// Exact change fingerprint (see [`Change::fingerprint`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<String>,
+    /// Change kind to acknowledge, for example `function_added`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<ChangeKind>,
+    /// Entity path or `*`-wildcard pattern, for example `function::*`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// Why the change is accepted. Required and non-empty.
+    pub reason: String,
+    /// Last day the entry applies (`YYYY-MM-DD`, inclusive).
+    #[serde(default, alias = "expiry", skip_serializing_if = "Option::is_none")]
+    pub expires: Option<String>,
+}
+
+impl AllowlistFile {
+    /// Parse a JSON allowlist document, rejecting malformed JSON.
+    pub fn parse_json(text: &str) -> Result<Self> {
+        serde_json::from_str(text)
+            .map_err(|error| ObservatoryError::invalid(format!("invalid allowlist file: {error}")))
+    }
+
+    /// Validate schema version, selectors, reasons, and expiry dates.
+    ///
+    /// `today` is an ISO `YYYY-MM-DD` UTC date. Expired entries are errors that
+    /// report the expiry date and the stated reason.
+    pub fn validate(&self, today: &str) -> Result<()> {
+        validate_date(today)?;
+        if self.schema_version != ALLOWLIST_SCHEMA_VERSION {
+            return Err(ObservatoryError::invalid(format!(
+                "unsupported allowlist schema_version `{}`; expected `{ALLOWLIST_SCHEMA_VERSION}`",
+                self.schema_version
+            )));
+        }
+        for (index, entry) in self.entries.iter().enumerate() {
+            if entry.reason.trim().is_empty() {
+                return Err(ObservatoryError::invalid(format!(
+                    "allowlist entry {index} must state a reason"
+                )));
+            }
+            if entry.fingerprint.is_none() && entry.kind.is_none() && entry.path.is_none() {
+                return Err(ObservatoryError::invalid(format!(
+                    "allowlist entry {index} must specify a fingerprint, kind, or path"
+                )));
+            }
+            if entry
+                .fingerprint
+                .as_deref()
+                .is_some_and(|fingerprint| fingerprint.trim().is_empty())
+            {
+                return Err(ObservatoryError::invalid(format!(
+                    "allowlist entry {index} has an empty fingerprint"
+                )));
+            }
+            if entry
+                .path
+                .as_deref()
+                .is_some_and(|path| path.trim().is_empty())
+            {
+                return Err(ObservatoryError::invalid(format!(
+                    "allowlist entry {index} has an empty path"
+                )));
+            }
+            if let Some(expires) = &entry.expires {
+                validate_date(expires).map_err(|error| {
+                    ObservatoryError::invalid(format!(
+                        "allowlist entry {index} has invalid expiry `{expires}`: {error}"
+                    ))
+                })?;
+                if expires.as_str() < today {
+                    return Err(ObservatoryError::invalid(format!(
+                        "allowlist entry {index} expired on {expires} (reason: {})",
+                        entry.reason
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn matches(&self, change: &Change) -> bool {
+        let fingerprint = change.fingerprint();
+        self.entries.iter().any(|entry| {
+            entry
+                .fingerprint
+                .as_deref()
+                .is_none_or(|expected| expected == fingerprint)
+                && entry.kind.is_none_or(|kind| kind == change.kind)
+                && entry
+                    .path
+                    .as_deref()
+                    .is_none_or(|pattern| wildcard_match(pattern, &change.path))
+        })
+    }
+}
+
+fn validate_date(value: &str) -> Result<()> {
+    let invalid =
+        || ObservatoryError::invalid(format!("invalid date `{value}`; expected YYYY-MM-DD"));
+    let bytes = value.as_bytes();
+    if bytes.len() != 10
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || !bytes
+            .iter()
+            .enumerate()
+            .all(|(index, byte)| index == 4 || index == 7 || byte.is_ascii_digit())
+    {
+        return Err(invalid());
+    }
+    let year: i64 = value[0..4].parse().map_err(|_| invalid())?;
+    let month: u32 = value[5..7].parse().map_err(|_| invalid())?;
+    let day: u32 = value[8..10].parse().map_err(|_| invalid())?;
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    let maximum_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return Err(invalid()),
+    };
+    if !(1..=maximum_day).contains(&day) {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+/// Today's UTC date as `YYYY-MM-DD`, without a calendar dependency.
+#[must_use]
+pub fn current_utc_date() -> String {
+    let seconds = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0);
+    let days = (seconds / 86_400) as i64;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = mp + if mp < 10 { 3 } else { -9 };
+    let year = yoe + era * 400 + if month <= 2 { 1 } else { 0 };
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
+fn wildcard_match(pattern: &str, text: &str) -> bool {
+    let pattern: Vec<char> = pattern.chars().collect();
+    let text: Vec<char> = text.chars().collect();
+    let (mut p, mut t) = (0usize, 0usize);
+    let mut star: Option<usize> = None;
+    let mut retry = 0usize;
+    while t < text.len() {
+        if p < pattern.len() && pattern[p] == text[t] {
+            p += 1;
+            t += 1;
+        } else if p < pattern.len() && pattern[p] == '*' {
+            star = Some(p);
+            p += 1;
+            retry = t;
+        } else if let Some(star_index) = star {
+            p = star_index + 1;
+            retry += 1;
+            t = retry;
+        } else {
+            return false;
+        }
+    }
+    while p < pattern.len() && pattern[p] == '*' {
+        p += 1;
+    }
+    p == pattern.len()
+}
+
+fn is_zero(value: &usize) -> bool {
+    *value == 0
+}
+
 /// Aggregate counts of a diff.
 ///
 /// [`Self::by_kind`] only contains kinds that occurred, keyed in the stable
@@ -158,7 +404,7 @@ pub struct Change {
 /// summary compact for CI gates.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct DiffSummary {
-    /// Total number of changes.
+    /// Total number of new (non-acknowledged) changes.
     pub total: usize,
     /// Breaking change count.
     pub breaking: usize,
@@ -168,22 +414,49 @@ pub struct DiffSummary {
     pub informational: usize,
     /// Change count per kind.
     pub by_kind: std::collections::BTreeMap<ChangeKind, usize>,
+    /// Changes excluded by an allowlist, counted separately.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub acknowledged: usize,
 }
 
 /// The result of diffing two interfaces.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InterfaceDiff {
-    /// All changes, deterministically ordered.
+    /// All new changes, deterministically ordered.
     pub changes: Vec<Change>,
-    /// Aggregate counts.
+    /// Aggregate counts of new changes.
     pub summary: DiffSummary,
+    /// Changes acknowledged by an allowlist, deterministically ordered.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub acknowledged_changes: Vec<Change>,
 }
 
 impl InterfaceDiff {
-    /// Whether any change is breaking.
+    /// Whether any new change is breaking.
     #[must_use]
     pub fn has_breaking_changes(&self) -> bool {
         self.summary.breaking > 0
+    }
+
+    /// Remove allowlisted changes from the new-change list and summary while
+    /// keeping them in [`Self::acknowledged_changes`] and counting them in
+    /// [`DiffSummary::acknowledged`].
+    pub fn apply_allowlist(&mut self, allowlist: &AllowlistFile, today: &str) -> Result<()> {
+        allowlist.validate(today)?;
+        let mut changes = Vec::with_capacity(self.changes.len());
+        let mut acknowledged = std::mem::take(&mut self.acknowledged_changes);
+        for change in self.changes.drain(..) {
+            if allowlist.matches(&change) {
+                acknowledged.push(change);
+            } else {
+                changes.push(change);
+            }
+        }
+        self.changes = changes;
+        let acknowledged_count = acknowledged.len();
+        self.acknowledged_changes = acknowledged;
+        self.summary = summarize(&self.changes, acknowledged_count);
+        Ok(())
     }
 
     /// Return a view containing only breaking changes.
@@ -200,8 +473,26 @@ impl InterfaceDiff {
                 .cloned()
                 .collect(),
             summary: self.summary.clone(),
+            acknowledged_changes: self.acknowledged_changes.clone(),
         }
     }
+}
+
+fn summarize(changes: &[Change], acknowledged: usize) -> DiffSummary {
+    let mut summary = DiffSummary {
+        acknowledged,
+        ..DiffSummary::default()
+    };
+    for change in changes {
+        summary.total += 1;
+        match change.severity {
+            Severity::Breaking => summary.breaking += 1,
+            Severity::NonBreaking => summary.non_breaking += 1,
+            Severity::Informational => summary.informational += 1,
+        }
+        *summary.by_kind.entry(change.kind).or_insert(0) += 1;
+    }
+    summary
 }
 
 /// Diff two canonical interfaces. The result is deterministic.
@@ -220,17 +511,12 @@ pub fn diff(old: &ContractInterface, new: &ContractInterface) -> InterfaceDiff {
             .then_with(|| a.detail.cmp(&b.detail))
     });
 
-    let mut summary = DiffSummary::default();
-    for change in &changes {
-        summary.total += 1;
-        match change.severity {
-            Severity::Breaking => summary.breaking += 1,
-            Severity::NonBreaking => summary.non_breaking += 1,
-            Severity::Informational => summary.informational += 1,
-        }
-        *summary.by_kind.entry(change.kind).or_insert(0) += 1;
+    let summary = summarize(&changes, 0);
+    InterfaceDiff {
+        changes,
+        summary,
+        acknowledged_changes: Vec::new(),
     }
-    InterfaceDiff { changes, summary }
 }
 
 /// Render a diff as deterministic Markdown, grouped by severity.
@@ -254,6 +540,12 @@ fn render_markdown_inner(result: &InterfaceDiff, breaking_only: bool) -> String 
         "- Breaking: {}\n- Non-breaking: {}\n- Informational: {}\n",
         result.summary.breaking, result.summary.non_breaking, result.summary.informational
     ));
+    if result.summary.acknowledged > 0 {
+        out.push_str(&format!(
+            "- Acknowledged: {}\n",
+            result.summary.acknowledged
+        ));
+    }
     let sections: &[(Severity, &str)] = if breaking_only {
         &[(Severity::Breaking, "Breaking")]
     } else {
@@ -276,6 +568,12 @@ fn render_markdown_inner(result: &InterfaceDiff, breaking_only: bool) -> String 
         }
         if !any {
             out.push_str("_None._\n");
+        }
+    }
+    if !result.acknowledged_changes.is_empty() {
+        out.push_str("\n## Acknowledged\n\n");
+        for change in &result.acknowledged_changes {
+            out.push_str(&format!("- `{}`: {}\n", change.path, change.detail));
         }
     }
     out
@@ -769,13 +1067,7 @@ fn enum_case_additions(old: &TypeEntry, new: &TypeEntry) -> Option<Vec<(String, 
     }
     let mut new_iter = new.enum_cases.iter();
     for old_case in &old.enum_cases {
-        if new_iter
-            .by_ref()
-            .find(|candidate| *candidate == old_case)
-            .is_none()
-        {
-            return None;
-        }
+        new_iter.by_ref().find(|candidate| *candidate == old_case)?;
     }
     let added = new
         .enum_cases
@@ -1041,7 +1333,7 @@ mod tests {
     };
 
     fn interface(entries: Vec<ScSpecEntry>) -> ContractInterface {
-        ContractInterface::from_spec(normalize(entries))
+        ContractInterface::from_spec(normalize(entries)).expect("valid spec")
     }
 
     /// Assert that diffing `old` against `new` yields exactly one change with the
@@ -1906,5 +2198,132 @@ mod tests {
             .expect("prefix topic change");
         let new_render = change.new.expect("new render");
         assert!(new_render.contains("prefix_topics=[mint]"));
+    }
+
+    #[test]
+    fn allowlist_matches_by_fingerprint_kind_and_path_pattern() {
+        let old = interface(vec![
+            spec_function("keep", &[], None),
+            spec_function("old", &[], None),
+        ]);
+        let new = interface(vec![
+            spec_function("keep", &[], None),
+            spec_function("added", &[], None),
+        ]);
+        let base = diff(&old, &new);
+        assert_eq!(base.changes.len(), 2);
+        let removed = base
+            .changes
+            .iter()
+            .find(|change| change.kind == ChangeKind::FunctionRemoved)
+            .unwrap()
+            .clone();
+
+        let allowlist = AllowlistFile {
+            schema_version: ALLOWLIST_SCHEMA_VERSION.to_string(),
+            entries: vec![
+                AllowlistEntry {
+                    fingerprint: Some(removed.fingerprint()),
+                    kind: None,
+                    path: None,
+                    reason: "known removal".to_string(),
+                    expires: None,
+                },
+                AllowlistEntry {
+                    fingerprint: None,
+                    kind: Some(ChangeKind::FunctionAdded),
+                    path: Some("function::*".to_string()),
+                    reason: "intentional additions".to_string(),
+                    expires: Some("2999-01-01".to_string()),
+                },
+            ],
+        };
+
+        let mut result = base.clone();
+        result.apply_allowlist(&allowlist, "2026-06-01").unwrap();
+        assert!(result.changes.is_empty());
+        assert_eq!(result.acknowledged_changes.len(), 2);
+        assert_eq!(result.summary.total, 0);
+        assert_eq!(result.summary.breaking, 0);
+        assert_eq!(result.summary.non_breaking, 0);
+        assert_eq!(result.summary.acknowledged, 2);
+        assert!(result.summary.by_kind.is_empty());
+
+        // Only the kind/path entry: the unlisted removal stays visible.
+        let partial = AllowlistFile {
+            schema_version: ALLOWLIST_SCHEMA_VERSION.to_string(),
+            entries: vec![allowlist.entries[1].clone()],
+        };
+        let mut result = base;
+        result.apply_allowlist(&partial, "2026-06-01").unwrap();
+        assert_eq!(result.changes.len(), 1);
+        assert_eq!(result.changes[0].kind, ChangeKind::FunctionRemoved);
+        assert_eq!(result.acknowledged_changes.len(), 1);
+        assert_eq!(result.summary.total, 1);
+        assert_eq!(result.summary.breaking, 1);
+        assert_eq!(result.summary.acknowledged, 1);
+
+        let markdown = render_markdown(&result);
+        assert!(markdown.contains("## Acknowledged"), "{markdown}");
+        assert!(
+            markdown.contains("known") || markdown.contains("old"),
+            "{markdown}"
+        );
+    }
+
+    #[test]
+    fn allowlist_wildcard_matching() {
+        assert!(wildcard_match("function::*", "function::transfer"));
+        assert!(wildcard_match("*", "anything"));
+        assert!(wildcard_match("type::S*", "type::Struct"));
+        assert!(!wildcard_match("function::add*", "function::transfer"));
+        assert!(!wildcard_match("function::transfer", "function::transfer2"));
+    }
+
+    #[test]
+    fn allowlist_rejects_expired_and_malformed_entries() {
+        let parse = |json: &str| AllowlistFile::parse_json(json);
+        let expired = parse(
+            r#"{"schema_version":"1.0","entries":[{"kind":"function_added","reason":"temporary","expires":"2026-05-31"}]}"#,
+        )
+        .unwrap();
+        let error = expired.validate("2026-06-01").unwrap_err().to_string();
+        assert!(error.contains("2026-05-31"), "{error}");
+        assert!(error.contains("temporary"), "{error}");
+        assert!(error.contains("expired"), "{error}");
+
+        let inclusive = parse(
+            r#"{"schema_version":"1.0","entries":[{"kind":"function_added","reason":"today","expires":"2026-06-01"}]}"#,
+        )
+        .unwrap();
+        assert!(inclusive.validate("2026-06-01").is_ok());
+        assert!(inclusive.validate("2026-06-02").is_err());
+
+        let invalid_date = parse(
+            r#"{"schema_version":"1.0","entries":[{"kind":"function_added","reason":"bad","expires":"2026-02-30"}]}"#,
+        )
+        .unwrap();
+        assert!(invalid_date.validate("2026-01-01").is_err());
+
+        let unknown_field = parse(
+            r#"{"schema_version":"1.0","entries":[{"kind":"function_added","reason":"x","bogus":1}]}"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(unknown_field.contains("unknown field"), "{unknown_field}");
+
+        let wrong_version = parse(r#"{"schema_version":"2.0","entries":[]}"#).unwrap();
+        assert!(wrong_version.validate("2026-06-01").is_err());
+
+        let no_selector = parse(r#"{"schema_version":"1.0","entries":[{"reason":"x"}]}"#).unwrap();
+        assert!(no_selector.validate("2026-06-01").is_err());
+
+        let no_reason = parse(
+            r#"{"schema_version":"1.0","entries":[{"kind":"function_added","reason":"  "}]}"#,
+        )
+        .unwrap();
+        assert!(no_reason.validate("2026-06-01").is_err());
+
+        assert!(parse("{").is_err());
     }
 }

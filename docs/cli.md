@@ -92,9 +92,14 @@ finding has a path. Rules and results are sorted, so the document is
 deterministic. The document describes bounded heuristics and is not a security
 certification. See [security.md](security.md#sarif-output).
 
-### `spec <WASM> [--function <NAME>] [--type <TYPE>]`
+### `spec <WASM> [--function <NAME> | --type <TYPE>] [--search <QUERY>] [--kind <KIND>]`
 
-Summarizes the contract specification. `--function` prints a single function;
+Summarizes the contract specification. `--search` filters functions, types,
+and events by a case-insensitive substring of their name; `--kind` restricts
+results to one of `function`, `struct`, `enum`, `union`, `error-enum`, or
+`event`. Empty matches succeed with an empty result. Filters compose with
+`--function`/`--type`; contradictory combinations (for example
+`--function x --kind struct`, or `--function` with `--type`) fail. `--function` prints a single function;
 `--type` prints a single user-defined type.
 
 In human output, documentation strings carried by the specification are
@@ -120,9 +125,13 @@ SSRF policy before any request. Without the `live` feature, omitting
 `--rpc-fixture` and the file fails with an actionable usage error (exit `2`).
 The default unit test suite stays offline.
 
-### `diff <OLD> <NEW> [--markdown] [--breaking-only]`
+### `diff <OLD> <NEW> [--allowlist <FILE>] [--markdown] [--breaking-only]`
 
-Diff two contract interfaces. Changes are classified as breaking,
+Diff two contract interfaces. `--allowlist` takes a versioned allowlist file
+(`.json`, `.yml`/`.yaml`, or `.toml`) of acknowledged changes matched by
+fingerprint or kind/path pattern; see
+[`interface-diff.md`](interface-diff.md#allowlist-for-acknowledged-changes).
+Malformed or expired allowlists fail before WASM is loaded. Changes are classified as breaking,
 non-breaking, or informational. Always exits `0`.
 
 `--breaking-only` restricts human output and `--markdown` to breaking changes

@@ -971,12 +971,10 @@ fn fingerprint_explain_reports_same_default_and_stable_components() {
         vec!["artifact", "contract_spec", "canonical_interface"]
     );
 
-    let spec_section = observatory_wasm::extract_custom_section(
-        &module,
-        observatory_wasm::CONTRACT_SPEC_SECTION,
-    )
-    .unwrap()
-    .expect("spec section");
+    let spec_section =
+        observatory_wasm::extract_custom_section(&module, observatory_wasm::CONTRACT_SPEC_SECTION)
+            .unwrap()
+            .expect("spec section");
     let interface = observatory_interface::ContractInterface::from_wasm(&module).unwrap();
     let canonical = interface.canonical_json().unwrap();
 
@@ -1049,12 +1047,7 @@ fn fingerprint_explain_separates_code_only_and_spec_only_changes() {
 
     let explain = |path: &std::path::Path| -> Value {
         let output = binary()
-            .args([
-                "fingerprint",
-                path.to_str().unwrap(),
-                "--explain",
-                "--json",
-            ])
+            .args(["fingerprint", path.to_str().unwrap(), "--explain", "--json"])
             .assert()
             .success()
             .get_output()
@@ -1101,10 +1094,8 @@ fn fingerprint_explain_separates_code_only_and_spec_only_changes() {
 
 #[test]
 fn diff_accepts_exported_interface_json_against_wasm() {
-    let old_wasm = module_with_spec(&[
-        spec_function("a", &[], None),
-        spec_function("b", &[], None),
-    ]);
+    let old_wasm =
+        module_with_spec(&[spec_function("a", &[], None), spec_function("b", &[], None)]);
     let new_wasm = module_with_spec(&[spec_function("a", &[], None)]);
     let exported = observatory_interface::ContractInterface::from_wasm(&old_wasm).unwrap();
     let interface_json = write_temp(&exported.canonical_json().unwrap(), ".json");
@@ -2012,7 +2003,10 @@ fn verify_interface_reports_a_match_against_a_fixture() {
         .stdout
         .clone();
     let document: serde_json::Value = serde_json::from_slice(&output).unwrap();
-    assert_eq!(document["data"]["compatibility"]["policy_source"], "default");
+    assert_eq!(
+        document["data"]["compatibility"]["policy_source"],
+        "default"
+    );
 }
 
 #[test]
@@ -2547,7 +2541,10 @@ fn diff_breaking_only_filters_human_output_and_keeps_summary_counts() {
         ".wasm",
     );
     let new = write_temp(
-        &module_with_spec(&[spec_function("a", &[], None), spec_function("fresh", &[], None)]),
+        &module_with_spec(&[
+            spec_function("a", &[], None),
+            spec_function("fresh", &[], None),
+        ]),
         ".wasm",
     );
     binary()
@@ -2573,7 +2570,10 @@ fn diff_breaking_only_markdown_omits_non_breaking_sections() {
         ".wasm",
     );
     let new = write_temp(
-        &module_with_spec(&[spec_function("a", &[], None), spec_function("fresh", &[], None)]),
+        &module_with_spec(&[
+            spec_function("a", &[], None),
+            spec_function("fresh", &[], None),
+        ]),
         ".wasm",
     );
     binary()
@@ -2600,7 +2600,10 @@ fn diff_breaking_only_json_filters_changes_but_keeps_full_summary() {
         ".wasm",
     );
     let new = write_temp(
-        &module_with_spec(&[spec_function("a", &[], None), spec_function("fresh", &[], None)]),
+        &module_with_spec(&[
+            spec_function("a", &[], None),
+            spec_function("fresh", &[], None),
+        ]),
         ".wasm",
     );
     let output = binary()
@@ -2617,7 +2620,9 @@ fn diff_breaking_only_json_filters_changes_but_keeps_full_summary() {
         .stdout
         .clone();
     let document: Value = serde_json::from_slice(&output).expect("valid JSON");
-    let changes = document["data"]["changes"].as_array().expect("changes array");
+    let changes = document["data"]["changes"]
+        .as_array()
+        .expect("changes array");
     assert_eq!(changes.len(), 1);
     assert_eq!(changes[0]["path"], "function::b");
     assert_eq!(changes[0]["severity"], "breaking");
@@ -3691,6 +3696,295 @@ fn verify_batch_junit_outputs_xml_and_rejects_other_commands() {
         .stderr(predicate::str::contains(
             "JUnit output is only available for `verify batch`",
         ));
+}
+
+fn filter_fixture() -> Vec<ScSpecEntry> {
+    use observatory_testutil::spec::{
+        spec_error_enum, spec_event, spec_function, spec_struct, spec_union,
+    };
+    use stellar_xdr::ScSpecEventParamLocationV0;
+    vec![
+        spec_function("transfer", &[], None),
+        spec_function("transfer_admin", &[], None),
+        spec_function("mint", &[], None),
+        spec_struct("Recipient", &[]),
+        spec_struct("TransferReceipt", &[]),
+        spec_union("Payload", &[("None", None)]),
+        spec_enum_with_doc("Status", "", &[("Active", "", 0)]),
+        spec_error_enum("TransferError", &[("Denied", 1)]),
+        spec_event(
+            "transfer_done",
+            &["transfer"],
+            &[(
+                "amount",
+                ScSpecTypeDef::I128,
+                ScSpecEventParamLocationV0::Data,
+            )],
+        ),
+    ]
+}
+
+#[test]
+fn spec_search_and_kind_filters_apply_to_human_and_json() {
+    let file = write_temp(&module_with_spec(&filter_fixture()), ".wasm");
+    let path = file.path().to_str().unwrap();
+
+    binary()
+        .args(["spec", path, "--search", "TRANSFER"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("fn transfer"))
+        .stdout(predicate::str::contains("fn transfer_admin"))
+        .stdout(predicate::str::contains("struct TransferReceipt"))
+        .stdout(predicate::str::contains("error enum TransferError"))
+        .stdout(predicate::str::contains("event transfer_done"))
+        .stdout(predicate::str::contains("struct Recipient").not())
+        .stdout(predicate::str::contains("fn mint").not());
+
+    let output = binary()
+        .args([
+            "spec", path, "--search", "transfer", "--kind", "function", "--json",
+        ])
+        .output()
+        .expect("run spec json");
+    assert!(output.status.success());
+    let document: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let spec = &document["data"]["spec"];
+    let functions: Vec<&str> = spec["functions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(functions, vec!["transfer", "transfer_admin"]);
+    assert!(spec["structs"].as_array().unwrap().is_empty());
+    assert!(spec["events"].as_array().unwrap().is_empty());
+    assert_eq!(document["data"]["summary"]["functions"], 2);
+    assert_eq!(document["data"]["summary"]["structs"], 0);
+
+    let output = binary()
+        .args(["spec", path, "--kind", "error-enum", "--json"])
+        .output()
+        .expect("run spec kind");
+    assert!(output.status.success());
+    let document: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let error_enums = document["data"]["spec"]["error_enums"].as_array().unwrap();
+    assert_eq!(error_enums.len(), 1);
+    assert_eq!(error_enums[0]["name"], "TransferError");
+    assert!(document["data"]["spec"]["functions"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+
+    // Empty matches are a successful, empty result.
+    let output = binary()
+        .args(["spec", path, "--search", "does-not-exist", "--json"])
+        .output()
+        .expect("run empty spec");
+    assert!(output.status.success());
+    let document: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(document["data"]["summary"]["functions"], 0);
+    assert!(document["data"]["spec"]["functions"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    binary()
+        .args(["spec", path, "--search", "does-not-exist"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("fn ").not());
+
+    // Composes with --function and --type.
+    binary()
+        .args([
+            "spec",
+            path,
+            "--function",
+            "transfer",
+            "--search",
+            "TRANSFER",
+            "--kind",
+            "function",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("function transfer"));
+    binary()
+        .args([
+            "spec",
+            path,
+            "--type",
+            "Recipient",
+            "--search",
+            "recip",
+            "--kind",
+            "struct",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("struct Recipient"));
+
+    // Contradictory combinations fail instead of printing something else.
+    binary()
+        .args(["spec", path, "--function", "transfer", "--search", "mint"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("no function named `transfer`"));
+    binary()
+        .args(["spec", path, "--function", "transfer", "--kind", "struct"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("cannot be combined"));
+    binary()
+        .args(["spec", path, "--type", "Recipient", "--kind", "function"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("cannot be combined"));
+    binary()
+        .args([
+            "spec",
+            path,
+            "--type",
+            "Recipient",
+            "--function",
+            "transfer",
+        ])
+        .assert()
+        .code(2);
+}
+
+#[test]
+fn spec_rejects_unknown_kind_as_usage_error() {
+    let file = write_temp(&module_with_spec(&filter_fixture()), ".wasm");
+    binary()
+        .args(["spec", file.path().to_str().unwrap(), "--kind", "bogus"])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("invalid value"));
+}
+
+#[test]
+fn diff_allowlist_separates_acknowledged_changes() {
+    let old = write_temp(
+        &module_with_spec(&[
+            spec_function("keep", &[], None),
+            spec_function("legacy", &[], None),
+        ]),
+        ".wasm",
+    );
+    let new = write_temp(
+        &module_with_spec(&[
+            spec_function("keep", &[], None),
+            spec_function("fresh", &[], None),
+        ]),
+        ".wasm",
+    );
+    let allowlist = write_temp(
+        br#"{
+            "schema_version": "1.0",
+            "entries": [
+                {"kind": "function_added", "path": "function::*", "reason": "approved addition"}
+            ]
+        }"#,
+        ".json",
+    );
+    let output = binary()
+        .args([
+            "diff",
+            old.path().to_str().unwrap(),
+            new.path().to_str().unwrap(),
+            "--allowlist",
+            allowlist.path().to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("run diff allowlist");
+    assert!(output.status.success());
+    let document: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let data = &document["data"];
+    let changes = data["changes"].as_array().unwrap();
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0]["kind"], "function_removed");
+    assert_eq!(changes[0]["path"], "function::legacy");
+    assert_eq!(data["summary"]["total"], 1);
+    assert_eq!(data["summary"]["breaking"], 1);
+    assert_eq!(data["summary"]["non_breaking"], 0);
+    assert_eq!(data["summary"]["acknowledged"], 1);
+    let acknowledged = data["acknowledged_changes"].as_array().unwrap();
+    assert_eq!(acknowledged.len(), 1);
+    assert_eq!(acknowledged[0]["kind"], "function_added");
+    assert_eq!(acknowledged[0]["path"], "function::fresh");
+
+    binary()
+        .args([
+            "diff",
+            old.path().to_str().unwrap(),
+            new.path().to_str().unwrap(),
+            "--allowlist",
+            allowlist.path().to_str().unwrap(),
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("acknowledged: 1"))
+        .stdout(predicate::str::contains("function::fresh"))
+        .stdout(predicate::str::contains("function::legacy"));
+}
+
+#[test]
+fn diff_rejects_malformed_or_expired_allowlist_before_wasm_work() {
+    let malformed = write_temp(b"{", ".json");
+    binary()
+        .args([
+            "diff",
+            "missing-old.wasm",
+            "missing-new.wasm",
+            "--allowlist",
+            malformed.path().to_str().unwrap(),
+        ])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("invalid allowlist file"))
+        .stderr(predicate::str::contains("missing-old.wasm").not());
+
+    let expired = write_temp(
+        br#"{
+            "schema_version": "1.0",
+            "entries": [
+                {"kind": "function_added", "reason": "temporary waiver", "expires": "2000-01-01"}
+            ]
+        }"#,
+        ".json",
+    );
+    binary()
+        .args([
+            "diff",
+            "missing-old.wasm",
+            "missing-new.wasm",
+            "--allowlist",
+            expired.path().to_str().unwrap(),
+        ])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("2000-01-01"))
+        .stderr(predicate::str::contains("temporary waiver"))
+        .stderr(predicate::str::contains("expired"))
+        .stderr(predicate::str::contains("missing-old.wasm").not());
+
+    let unknown = write_temp(
+        br#"{"schema_version":"1.0","entries":[{"kind":"function_added","reason":"x","surprise":true}]}"#,
+        ".json",
+    );
+    binary()
+        .args([
+            "diff",
+            "missing-old.wasm",
+            "missing-new.wasm",
+            "--allowlist",
+            unknown.path().to_str().unwrap(),
+        ])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("unknown field"));
 }
 
 #[test]

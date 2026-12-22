@@ -16,6 +16,11 @@
       "required": ["changes", "summary"],
       "properties": {
         "changes": { "type": "array", "items": { "type": "object" } },
+        "acknowledged_changes": {
+          "type": "array",
+          "items": { "type": "object" },
+          "description": "Changes acknowledged by --allowlist and excluded from changes and summary counts."
+        },
         "summary": {
           "type": "object",
           "additionalProperties": false,
@@ -25,6 +30,11 @@
             "breaking": { "type": "integer", "minimum": 0 },
             "non_breaking": { "type": "integer", "minimum": 0 },
             "informational": { "type": "integer", "minimum": 0 },
+            "acknowledged": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "Changes excluded by --allowlist; omitted when zero."
+            },
             "by_kind": {
               "type": "object",
               "description": "Counts per change kind. Absent kinds are zero; keys follow the ChangeKind declaration order.",

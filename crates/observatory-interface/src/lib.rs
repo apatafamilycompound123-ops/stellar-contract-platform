@@ -23,6 +23,7 @@
 //! covering the public documentation itself.
 
 use observatory_core::hash::{sha256_hex, HashAlgorithm};
+use observatory_core::limits::{validate_symbol_bytes, MAX_SPEC_ENTRIES, MAX_SPEC_SECTION_BYTES};
 use observatory_core::{ObservatoryError, Result};
 use observatory_spec::{
     ContractSpec, SpecEnum, SpecErrorEnum, SpecEvent, SpecFunction, SpecStruct, SpecType, SpecUnion,
@@ -32,6 +33,10 @@ use serde::{Deserialize, Serialize};
 
 /// Version of the canonical interface representation.
 pub const INTERFACE_SCHEMA_VERSION: &str = "1.0";
+
+/// Schema version of the versioned JSON specification input accepted by
+/// [`ContractInterface::from_spec_json`].
+pub const SPEC_JSON_SCHEMA_VERSION: &str = observatory_spec::SPEC_JSON_SCHEMA_VERSION;
 
 /// Options controlling how an interface is canonicalized and fingerprinted.
 ///
@@ -97,8 +102,10 @@ pub struct ContractInterface {
 
 impl ContractInterface {
     /// Build a canonical interface from a normalized specification.
-    #[must_use]
-    pub fn from_spec(spec: ContractSpec) -> Self {
+    ///
+    /// Symbol and entity names are validated against the 32-byte Soroban limit
+    /// during canonicalization.
+    pub fn from_spec(spec: ContractSpec) -> Result<Self> {
         let mut interface = ContractInterface {
             schema_version: INTERFACE_SCHEMA_VERSION.to_string(),
             functions: spec.functions,
@@ -108,22 +115,50 @@ impl ContractInterface {
             error_enums: spec.error_enums,
             events: spec.events,
         };
-        interface.canonicalize();
-        interface
+        interface.canonicalize()?;
+        Ok(interface)
+    }
+
+    /// Build a canonical interface from a versioned JSON specification.
+    ///
+    /// The document has a required `schema_version` equal to
+    /// [`SPEC_JSON_SCHEMA_VERSION`] plus the six arrays of
+    /// [`observatory_spec::ContractSpec`] (`functions`, `structs`, `unions`,
+    /// `enums`, `error_enums`, `events`). Unknown and missing fields are
+    /// rejected with their JSON path. The input is bounded by
+    /// [`MAX_SPEC_SECTION_BYTES`] and [`MAX_SPEC_ENTRIES`], and the result
+    /// goes through the same canonicalization and validation path as WASM
+    /// extraction.
+    pub fn from_spec_json(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() > MAX_SPEC_SECTION_BYTES {
+            return Err(ObservatoryError::spec(format!(
+                "specification JSON is {} bytes, exceeding the {} byte limit",
+                bytes.len(),
+                MAX_SPEC_SECTION_BYTES
+            )));
+        }
+        let text = std::str::from_utf8(bytes)
+            .map_err(|error| ObservatoryError::spec(format!("invalid spec JSON: {error}")))?;
+        let mut value: serde_json::Value = serde_json::from_str(text)
+            .map_err(|error| ObservatoryError::spec(format!("invalid spec JSON: {error}")))?;
+        validate_spec_json(&value)?;
+        if let Some(object) = value.as_object_mut() {
+            object.remove("schema_version");
+        }
+        let spec: ContractSpec = serde_json::from_value(value).map_err(|error| {
+            ObservatoryError::spec(format!("invalid spec JSON at `$`: {error}"))
+        })?;
+        ContractInterface::from_spec(spec)
     }
 
     /// Parse a contract specification directly from WASM bytes.
     pub fn from_wasm(wasm: &[u8]) -> Result<Self> {
-        Ok(ContractInterface::from_spec(observatory_spec::parse_wasm(
-            wasm,
-        )?))
+        ContractInterface::from_spec(observatory_spec::parse_wasm(wasm)?)
     }
 
     /// Parse a contract interface from a raw specification section.
     pub fn from_spec_bytes(bytes: &[u8]) -> Result<Self> {
-        Ok(ContractInterface::from_spec(observatory_spec::parse(
-            bytes,
-        )?))
+        ContractInterface::from_spec(observatory_spec::parse(bytes)?)
     }
 
     /// Parse and validate a canonical interface JSON document.
@@ -142,7 +177,7 @@ impl ContractInterface {
             )));
         }
         let mut interface = interface;
-        interface.canonicalize();
+        interface.canonicalize()?;
         Ok(interface)
     }
 
@@ -152,12 +187,16 @@ impl ContractInterface {
     }
 
     /// Sort all name-keyed collections. Field/parameter/case order is preserved.
-    pub fn canonicalize(&mut self) {
-        self.canonicalize_with(CanonicalizeOptions::standard());
+    ///
+    /// Returns a typed validation error when any symbol name exceeds
+    /// [`observatory_core::limits::MAX_SYMBOL_BYTES`].
+    pub fn canonicalize(&mut self) -> Result<()> {
+        self.canonicalize_with(CanonicalizeOptions::standard())
     }
 
     /// Canonicalize with explicit options, optionally clearing documentation.
-    pub fn canonicalize_with(&mut self, options: CanonicalizeOptions) {
+    pub fn canonicalize_with(&mut self, options: CanonicalizeOptions) -> Result<()> {
+        validate_interface_symbols(self)?;
         self.functions.sort_by(|a, b| a.name.cmp(&b.name));
         self.structs.sort_by(|a, b| a.name.cmp(&b.name));
         self.unions.sort_by(|a, b| a.name.cmp(&b.name));
@@ -167,6 +206,7 @@ impl ContractInterface {
         if options.ignore_docs {
             self.clear_docs();
         }
+        Ok(())
     }
 
     fn clear_docs(&mut self) {
@@ -465,6 +505,419 @@ pub fn type_references_udt(ty: &SpecType) -> bool {
     ty.references_udt()
 }
 
+fn validate_interface_symbols(interface: &ContractInterface) -> Result<()> {
+    for (index, function) in interface.functions.iter().enumerate() {
+        validate_symbol_bytes(&format!("functions[{index}].name"), &function.name)?;
+        for (param, input) in function.inputs.iter().enumerate() {
+            validate_symbol_bytes(
+                &format!("functions[{index}].inputs[{param}].name"),
+                &input.name,
+            )?;
+        }
+    }
+    for (index, item) in interface.structs.iter().enumerate() {
+        validate_symbol_bytes(&format!("structs[{index}].name"), &item.name)?;
+        for (field, item_field) in item.fields.iter().enumerate() {
+            validate_symbol_bytes(
+                &format!("structs[{index}].fields[{field}].name"),
+                &item_field.name,
+            )?;
+        }
+    }
+    for (index, item) in interface.unions.iter().enumerate() {
+        validate_symbol_bytes(&format!("unions[{index}].name"), &item.name)?;
+        for (case, item_case) in item.cases.iter().enumerate() {
+            validate_symbol_bytes(
+                &format!("unions[{index}].cases[{case}].name"),
+                &item_case.name,
+            )?;
+        }
+    }
+    for (index, item) in interface.enums.iter().enumerate() {
+        validate_symbol_bytes(&format!("enums[{index}].name"), &item.name)?;
+        for (case, item_case) in item.cases.iter().enumerate() {
+            validate_symbol_bytes(
+                &format!("enums[{index}].cases[{case}].name"),
+                &item_case.name,
+            )?;
+        }
+    }
+    for (index, item) in interface.error_enums.iter().enumerate() {
+        validate_symbol_bytes(&format!("error_enums[{index}].name"), &item.name)?;
+        for (case, item_case) in item.cases.iter().enumerate() {
+            validate_symbol_bytes(
+                &format!("error_enums[{index}].cases[{case}].name"),
+                &item_case.name,
+            )?;
+        }
+    }
+    for (index, event) in interface.events.iter().enumerate() {
+        validate_symbol_bytes(&format!("events[{index}].name"), &event.name)?;
+        for (topic, prefix) in event.prefix_topics.iter().enumerate() {
+            validate_symbol_bytes(&format!("events[{index}].prefix_topics[{topic}]"), prefix)?;
+        }
+        for (param, item_param) in event.params.iter().enumerate() {
+            validate_symbol_bytes(
+                &format!("events[{index}].params[{param}].name"),
+                &item_param.name,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn json_error(path: &str, message: impl std::fmt::Display) -> ObservatoryError {
+    ObservatoryError::spec(format!("invalid spec JSON at `{path}`: {message}"))
+}
+
+fn child_path(path: &str, field: &str) -> String {
+    format!("{path}.{field}")
+}
+
+fn index_path(path: &str, index: usize) -> String {
+    format!("{path}[{index}]")
+}
+
+fn json_object<'a>(
+    value: &'a serde_json::Value,
+    path: &str,
+) -> Result<&'a serde_json::Map<String, serde_json::Value>> {
+    value
+        .as_object()
+        .ok_or_else(|| json_error(path, "expected an object"))
+}
+
+fn check_keys(
+    object: &serde_json::Map<String, serde_json::Value>,
+    path: &str,
+    required: &[&str],
+    optional: &[&str],
+) -> Result<()> {
+    for key in object.keys() {
+        if !required.contains(&key.as_str()) && !optional.contains(&key.as_str()) {
+            return Err(json_error(
+                &child_path(path, key),
+                format!("unknown field `{key}`"),
+            ));
+        }
+    }
+    for name in required {
+        if !object.contains_key(*name) {
+            return Err(json_error(
+                &child_path(path, name),
+                format!("missing required field `{name}`"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn json_value<'a>(
+    object: &'a serde_json::Map<String, serde_json::Value>,
+    path: &str,
+    name: &str,
+) -> Result<&'a serde_json::Value> {
+    object.get(name).ok_or_else(|| {
+        json_error(
+            &child_path(path, name),
+            format!("missing required field `{name}`"),
+        )
+    })
+}
+
+fn json_string<'a>(value: &'a serde_json::Value, path: &str) -> Result<&'a str> {
+    value
+        .as_str()
+        .ok_or_else(|| json_error(path, "expected a string"))
+}
+
+fn json_array<'a>(value: &'a serde_json::Value, path: &str) -> Result<&'a [serde_json::Value]> {
+    value
+        .as_array()
+        .map(Vec::as_slice)
+        .ok_or_else(|| json_error(path, "expected an array"))
+}
+
+fn json_u32(value: &serde_json::Value, path: &str) -> Result<u32> {
+    value
+        .as_u64()
+        .and_then(|number| u32::try_from(number).ok())
+        .ok_or_else(|| json_error(path, "expected an unsigned 32-bit integer"))
+}
+
+fn validate_json_type(value: &serde_json::Value, path: &str) -> Result<()> {
+    if let Some(name) = value.as_str() {
+        const PRIMITIVES: &[&str] = &[
+            "val",
+            "bool",
+            "void",
+            "error",
+            "u32",
+            "i32",
+            "u64",
+            "i64",
+            "timepoint",
+            "duration",
+            "u128",
+            "i128",
+            "u256",
+            "i256",
+            "bytes",
+            "string",
+            "symbol",
+            "address",
+            "muxed_address",
+        ];
+        if PRIMITIVES.contains(&name) {
+            return Ok(());
+        }
+        return Err(json_error(path, format!("unknown type variant `{name}`")));
+    }
+    let object = json_object(value, path)?;
+    const VARIANTS: &[&str] = &["option", "vec", "result", "map", "tuple", "bytes_n", "udt"];
+    if let Some(key) = object.keys().find(|key| !VARIANTS.contains(&key.as_str())) {
+        return Err(json_error(
+            &child_path(path, key),
+            format!("unknown type variant `{key}`"),
+        ));
+    }
+    if object.len() != 1 {
+        return Err(json_error(
+            path,
+            "expected an object with exactly one type variant",
+        ));
+    }
+    let (variant, inner) = object.iter().next().expect("one key");
+    let inner_path = child_path(path, variant);
+    match variant.as_str() {
+        "option" | "vec" => validate_json_type(inner, &inner_path),
+        "result" => {
+            let inner_object = json_object(inner, &inner_path)?;
+            check_keys(inner_object, &inner_path, &["ok", "error"], &[])?;
+            validate_json_type(
+                json_value(inner_object, &inner_path, "ok")?,
+                &child_path(&inner_path, "ok"),
+            )?;
+            validate_json_type(
+                json_value(inner_object, &inner_path, "error")?,
+                &child_path(&inner_path, "error"),
+            )
+        }
+        "map" => {
+            let inner_object = json_object(inner, &inner_path)?;
+            check_keys(inner_object, &inner_path, &["key", "value"], &[])?;
+            validate_json_type(
+                json_value(inner_object, &inner_path, "key")?,
+                &child_path(&inner_path, "key"),
+            )?;
+            validate_json_type(
+                json_value(inner_object, &inner_path, "value")?,
+                &child_path(&inner_path, "value"),
+            )
+        }
+        "tuple" => {
+            for (index, item) in json_array(inner, &inner_path)?.iter().enumerate() {
+                validate_json_type(item, &index_path(&inner_path, index))?;
+            }
+            Ok(())
+        }
+        "bytes_n" => {
+            let inner_object = json_object(inner, &inner_path)?;
+            check_keys(inner_object, &inner_path, &["bytes"], &[])?;
+            let bytes_path = child_path(&inner_path, "bytes");
+            json_u32(json_value(inner_object, &inner_path, "bytes")?, &bytes_path)?;
+            Ok(())
+        }
+        "udt" => {
+            let inner_object = json_object(inner, &inner_path)?;
+            check_keys(inner_object, &inner_path, &["name"], &[])?;
+            let name_path = child_path(&inner_path, "name");
+            json_string(json_value(inner_object, &inner_path, "name")?, &name_path)?;
+            Ok(())
+        }
+        _ => unreachable!("variant list checked above"),
+    }
+}
+
+fn validate_named_entry(
+    value: &serde_json::Value,
+    path: &str,
+    fields: &[(&str, &str)],
+) -> Result<()> {
+    let object = json_object(value, path)?;
+    let required: Vec<&str> = fields.iter().map(|(name, _)| *name).collect();
+    check_keys(object, path, &required, &[])?;
+    for (name, kind) in fields {
+        let field_path = child_path(path, name);
+        let field = json_value(object, path, name)?;
+        match *kind {
+            "string" => {
+                json_string(field, &field_path)?;
+            }
+            "type" => validate_json_type(field, &field_path)?,
+            "u32" => {
+                json_u32(field, &field_path)?;
+            }
+            "strings" => {
+                for (index, item) in json_array(field, &field_path)?.iter().enumerate() {
+                    json_string(item, &index_path(&field_path, index))?;
+                }
+            }
+            "types" => {
+                for (index, item) in json_array(field, &field_path)?.iter().enumerate() {
+                    validate_json_type(item, &index_path(&field_path, index))?;
+                }
+            }
+            "params" => {
+                for (index, item) in json_array(field, &field_path)?.iter().enumerate() {
+                    validate_named_entry(
+                        item,
+                        &index_path(&field_path, index),
+                        &[("name", "string"), ("doc", "string"), ("ty", "type")],
+                    )?;
+                }
+            }
+            "fields" => {
+                for (index, item) in json_array(field, &field_path)?.iter().enumerate() {
+                    validate_named_entry(
+                        item,
+                        &index_path(&field_path, index),
+                        &[("name", "string"), ("doc", "string"), ("ty", "type")],
+                    )?;
+                }
+            }
+            "union_cases" => {
+                for (index, item) in json_array(field, &field_path)?.iter().enumerate() {
+                    validate_named_entry(
+                        item,
+                        &index_path(&field_path, index),
+                        &[("name", "string"), ("doc", "string"), ("types", "types")],
+                    )?;
+                }
+            }
+            "enum_cases" => {
+                for (index, item) in json_array(field, &field_path)?.iter().enumerate() {
+                    let case_path = index_path(&field_path, index);
+                    let case = json_object(item, &case_path)?;
+                    check_keys(case, &case_path, &["name", "value"], &["doc"])?;
+                    json_string(
+                        json_value(case, &case_path, "name")?,
+                        &child_path(&case_path, "name"),
+                    )?;
+                    if let Some(doc) = case.get("doc") {
+                        json_string(doc, &child_path(&case_path, "doc"))?;
+                    }
+                    json_u32(
+                        json_value(case, &case_path, "value")?,
+                        &child_path(&case_path, "value"),
+                    )?;
+                }
+            }
+            "event_params" => {
+                for (index, item) in json_array(field, &field_path)?.iter().enumerate() {
+                    let param_path = index_path(&field_path, index);
+                    let param = json_object(item, &param_path)?;
+                    check_keys(param, &param_path, &["name", "ty", "location"], &[])?;
+                    json_string(
+                        json_value(param, &param_path, "name")?,
+                        &child_path(&param_path, "name"),
+                    )?;
+                    validate_json_type(
+                        json_value(param, &param_path, "ty")?,
+                        &child_path(&param_path, "ty"),
+                    )?;
+                    json_string(
+                        json_value(param, &param_path, "location")?,
+                        &child_path(&param_path, "location"),
+                    )?;
+                }
+            }
+            _ => unreachable!("field kinds are internal"),
+        }
+    }
+    Ok(())
+}
+
+fn validate_spec_json(value: &serde_json::Value) -> Result<()> {
+    let root = json_object(value, "$")?;
+    check_keys(
+        root,
+        "$",
+        &[
+            "schema_version",
+            "functions",
+            "structs",
+            "unions",
+            "enums",
+            "error_enums",
+            "events",
+        ],
+        &[],
+    )?;
+    let version_path = child_path("$", "schema_version");
+    let version = json_string(json_value(root, "$", "schema_version")?, &version_path)?;
+    if version != SPEC_JSON_SCHEMA_VERSION {
+        return Err(json_error(
+            &version_path,
+            format!(
+                "unsupported schema_version `{version}`; expected `{SPEC_JSON_SCHEMA_VERSION}`"
+            ),
+        ));
+    }
+
+    let function_fields: &[(&str, &str)] = &[
+        ("name", "string"),
+        ("doc", "string"),
+        ("inputs", "params"),
+        ("outputs", "types"),
+    ];
+    let struct_fields: &[(&str, &str)] =
+        &[("name", "string"), ("doc", "string"), ("fields", "fields")];
+    let union_fields: &[(&str, &str)] = &[
+        ("name", "string"),
+        ("doc", "string"),
+        ("cases", "union_cases"),
+    ];
+    let enum_fields: &[(&str, &str)] = &[
+        ("name", "string"),
+        ("doc", "string"),
+        ("cases", "enum_cases"),
+    ];
+    // `SpecParam` includes `doc`; event params do not.
+    let mut entry_count = 0usize;
+    for (field, fields) in [
+        ("functions", function_fields),
+        ("structs", struct_fields),
+        ("unions", union_fields),
+        ("enums", enum_fields),
+        ("error_enums", enum_fields),
+        (
+            "events",
+            &[
+                ("name", "string"),
+                ("doc", "string"),
+                ("prefix_topics", "strings"),
+                ("params", "event_params"),
+                ("data_format", "string"),
+            ] as &[(&str, &str)],
+        ),
+    ] {
+        let field_path = child_path("$", field);
+        let items = json_array(json_value(root, "$", field)?, &field_path)?;
+        entry_count = entry_count.saturating_add(items.len());
+        if entry_count > MAX_SPEC_ENTRIES {
+            return Err(json_error(
+                &field_path,
+                format!("specification has more than {MAX_SPEC_ENTRIES} entries"),
+            ));
+        }
+        for (index, item) in items.iter().enumerate() {
+            validate_named_entry(item, &index_path(&field_path, index), fields)?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -472,17 +925,21 @@ mod tests {
     use observatory_testutil::spec::{spec_enum, spec_function, spec_struct, ty_udt};
     use stellar_xdr::{ScSpecEntry, ScSpecTypeDef};
 
+    fn from_spec(spec: ContractSpec) -> ContractInterface {
+        ContractInterface::from_spec(spec).expect("valid spec")
+    }
+
     fn spec(entries: Vec<ScSpecEntry>) -> ContractSpec {
         normalize(entries)
     }
 
     #[test]
     fn canonicalizes_by_name() {
-        let a = ContractInterface::from_spec(spec(vec![
+        let a = from_spec(spec(vec![
             spec_function("b", &[], None),
             spec_function("a", &[], None),
         ]));
-        let b = ContractInterface::from_spec(spec(vec![
+        let b = from_spec(spec(vec![
             spec_function("a", &[], None),
             spec_function("b", &[], None),
         ]));
@@ -493,12 +950,12 @@ mod tests {
 
     #[test]
     fn fingerprint_changes_with_interface() {
-        let a = ContractInterface::from_spec(spec(vec![spec_function(
+        let a = from_spec(spec(vec![spec_function(
             "f",
             &[("x", ScSpecTypeDef::U32)],
             None,
         )]));
-        let b = ContractInterface::from_spec(spec(vec![spec_function(
+        let b = from_spec(spec(vec![spec_function(
             "f",
             &[("x", ScSpecTypeDef::I64)],
             None,
@@ -508,12 +965,12 @@ mod tests {
 
     #[test]
     fn parameter_order_is_semantic() {
-        let a = ContractInterface::from_spec(spec(vec![spec_function(
+        let a = from_spec(spec(vec![spec_function(
             "f",
             &[("x", ScSpecTypeDef::U32), ("y", ScSpecTypeDef::U32)],
             None,
         )]));
-        let b = ContractInterface::from_spec(spec(vec![spec_function(
+        let b = from_spec(spec(vec![spec_function(
             "f",
             &[("y", ScSpecTypeDef::U32), ("x", ScSpecTypeDef::U32)],
             None,
@@ -523,7 +980,7 @@ mod tests {
 
     #[test]
     fn type_lookup_and_counts() {
-        let interface = ContractInterface::from_spec(spec(vec![
+        let interface = from_spec(spec(vec![
             spec_function("f", &[("s", ty_udt("S"))], None),
             spec_struct("S", &[("a", ScSpecTypeDef::U32)]),
             spec_enum("E", &[("A", 0)]),
@@ -543,7 +1000,7 @@ mod tests {
         use observatory_testutil::spec::{spec_error_enum, spec_event, spec_union};
         use stellar_xdr::ScSpecEventParamLocationV0;
 
-        let subset = ContractInterface::from_spec(spec(vec![
+        let subset = from_spec(spec(vec![
             spec_function(
                 "ping",
                 &[("n", ScSpecTypeDef::U32)],
@@ -566,7 +1023,7 @@ mod tests {
                 )],
             ),
         ]));
-        let superset = ContractInterface::from_spec(spec(vec![
+        let superset = from_spec(spec(vec![
             spec_function(
                 "ping",
                 &[("n", ScSpecTypeDef::U32)],
@@ -602,25 +1059,25 @@ mod tests {
         use observatory_testutil::spec::spec_event;
         use stellar_xdr::ScSpecEventParamLocationV0;
 
-        let base = ContractInterface::from_spec(spec(vec![
+        let base = from_spec(spec(vec![
             spec_function("f", &[("x", ScSpecTypeDef::U32)], None),
             spec_struct("S", &[("a", ScSpecTypeDef::U32)]),
         ]));
 
-        let changed_parameter = ContractInterface::from_spec(spec(vec![
+        let changed_parameter = from_spec(spec(vec![
             spec_function("f", &[("x", ScSpecTypeDef::U64)], None),
             spec_struct("S", &[("a", ScSpecTypeDef::U32)]),
         ]));
-        let changed_field = ContractInterface::from_spec(spec(vec![
+        let changed_field = from_spec(spec(vec![
             spec_function("f", &[("x", ScSpecTypeDef::U32)], None),
             spec_struct("S", &[("a", ScSpecTypeDef::Bool)]),
         ]));
-        let missing_entity = ContractInterface::from_spec(spec(vec![spec_function(
+        let missing_entity = from_spec(spec(vec![spec_function(
             "f",
             &[("x", ScSpecTypeDef::U32)],
             None,
         )]));
-        let different_event = ContractInterface::from_spec(spec(vec![
+        let different_event = from_spec(spec(vec![
             spec_function("f", &[("x", ScSpecTypeDef::U32)], None),
             spec_struct("S", &[("a", ScSpecTypeDef::U32)]),
             spec_event(
@@ -642,7 +1099,7 @@ mod tests {
 
     #[test]
     fn subset_ignores_documentation() {
-        let plain = ContractInterface::from_spec(spec(vec![spec_function(
+        let plain = from_spec(spec(vec![spec_function(
             "f",
             &[("x", ScSpecTypeDef::U32)],
             None,
@@ -653,7 +1110,7 @@ mod tests {
             if let ScSpecEntry::FunctionV0(function) = &mut entry {
                 function.doc = StringM::try_from("docs").unwrap();
             }
-            ContractInterface::from_spec(spec(vec![entry]))
+            from_spec(spec(vec![entry]))
         };
         assert!(plain.is_subset_of(&documented));
         assert!(documented.is_subset_of(&plain));
@@ -664,7 +1121,7 @@ mod tests {
         use observatory_testutil::spec::{spec_error_enum, spec_event, spec_union};
         use stellar_xdr::ScSpecEventParamLocationV0;
 
-        let plain = ContractInterface::from_spec(spec(vec![
+        let plain = from_spec(spec(vec![
             spec_function("f", &[("x", ScSpecTypeDef::U32)], Some(ScSpecTypeDef::Bool)),
             spec_struct("S", &[("a", ScSpecTypeDef::U32)]),
             spec_union("U", &[("A", Some(vec![ScSpecTypeDef::U32]))]),
@@ -719,7 +1176,7 @@ mod tests {
         assert_eq!(documented.functions[0].doc, "function docs");
 
         let mut cleared = documented.clone();
-        cleared.canonicalize_with(ignoring);
+        cleared.canonicalize_with(ignoring).unwrap();
         assert_eq!(cleared.fingerprint().unwrap(), plain.fingerprint().unwrap());
         assert!(cleared.functions[0].doc.is_empty());
         assert!(cleared.functions[0].inputs[0].doc.is_empty());
@@ -732,7 +1189,7 @@ mod tests {
 
     #[test]
     fn empty_interface_is_empty() {
-        let interface = ContractInterface::from_spec(ContractSpec::default());
+        let interface = from_spec(ContractSpec::default());
         assert!(interface.is_empty());
         assert_eq!(interface.entity_count(), 0);
     }
@@ -751,7 +1208,7 @@ mod tests {
         use observatory_testutil::spec::{spec_error_enum, spec_event, spec_union};
         use stellar_xdr::ScSpecEventParamLocationV0;
 
-        let interface = ContractInterface::from_spec(spec(vec![
+        let interface = from_spec(spec(vec![
             spec_struct(
                 "Config",
                 &[
@@ -804,7 +1261,7 @@ mod tests {
 
     #[test]
     fn known_fingerprint_vector() {
-        let interface = ContractInterface::from_spec(spec(vec![spec_function(
+        let interface = from_spec(spec(vec![spec_function(
             "ping",
             &[("n", ScSpecTypeDef::U32)],
             Some(ScSpecTypeDef::Bool),
@@ -826,7 +1283,8 @@ mod tests {
             "ping",
             &[("n", ScSpecTypeDef::U32)],
             Some(ScSpecTypeDef::Bool),
-        )]));
+        )]))
+        .unwrap();
         let canonical = interface.canonical_json().unwrap();
         let sha256 = interface
             .fingerprint_with_algorithm(HashAlgorithm::Sha256)
@@ -853,7 +1311,8 @@ mod tests {
             "f",
             &[("x", ScSpecTypeDef::U32)],
             None,
-        )]));
+        )]))
+        .unwrap();
         let mut documented = plain.clone();
         documented.functions[0].doc = "function docs".to_string();
 
@@ -878,7 +1337,7 @@ mod tests {
             ScSpecTypeResult, ScSpecTypeTuple, ScSpecTypeVec, VecM,
         };
 
-        let primitives = ContractInterface::from_spec(spec(vec![spec_function(
+        let primitives = from_spec(spec(vec![spec_function(
             "primitives",
             &[
                 ("bool", ScSpecTypeDef::Bool),
@@ -896,7 +1355,7 @@ mod tests {
             Some(ScSpecTypeDef::Void),
         )]));
 
-        let composites = ContractInterface::from_spec(spec(vec![spec_function(
+        let composites = from_spec(spec(vec![spec_function(
             "composites",
             &[
                 (
@@ -937,7 +1396,7 @@ mod tests {
             None,
         )]));
 
-        let udts = ContractInterface::from_spec(spec(vec![
+        let udts = from_spec(spec(vec![
             spec_struct(
                 "Config",
                 &[
@@ -958,7 +1417,7 @@ mod tests {
             ),
         ]));
 
-        let events = ContractInterface::from_spec(spec(vec![
+        let events = from_spec(spec(vec![
             spec_event(
                 "transfer",
                 &["transfer", "v1"],
@@ -998,7 +1457,7 @@ mod tests {
                 &[("field", ScSpecTypeDef::U32)],
             ));
         }
-        let large = ContractInterface::from_spec(spec(large_entries));
+        let large = from_spec(spec(large_entries));
 
         vec![
             ("primitives", primitives),
@@ -1089,5 +1548,281 @@ mod tests {
                 "fingerprint vector `{name}` changed; update the digest only for a deliberate serialization change"
             );
         }
+    }
+
+    fn model_function(name: &str) -> SpecFunction {
+        SpecFunction {
+            name: name.to_string(),
+            doc: String::new(),
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn symbol_byte_limits_enforced_for_all_entity_kinds() {
+        use observatory_spec::SpecEnumCase;
+
+        let exact = "a".repeat(observatory_spec::MAX_SYMBOL_BYTES);
+        assert!(ContractInterface::from_spec(ContractSpec {
+            functions: vec![model_function(&exact)],
+            ..Default::default()
+        })
+        .is_ok());
+
+        let above = "a".repeat(observatory_spec::MAX_SYMBOL_BYTES + 1);
+        let long = above.as_str();
+        let cases = [
+            (
+                "functions[0].name",
+                ContractSpec {
+                    functions: vec![model_function(long)],
+                    ..Default::default()
+                },
+            ),
+            (
+                "structs[0].name",
+                ContractSpec {
+                    structs: vec![SpecStruct {
+                        name: long.to_string(),
+                        doc: String::new(),
+                        fields: Vec::new(),
+                    }],
+                    ..Default::default()
+                },
+            ),
+            (
+                "structs[0].fields[0].name",
+                ContractSpec {
+                    structs: vec![SpecStruct {
+                        name: "S".to_string(),
+                        doc: String::new(),
+                        fields: vec![observatory_spec::SpecField {
+                            name: long.to_string(),
+                            doc: String::new(),
+                            ty: SpecType::U32,
+                        }],
+                    }],
+                    ..Default::default()
+                },
+            ),
+            (
+                "unions[0].cases[0].name",
+                ContractSpec {
+                    unions: vec![SpecUnion {
+                        name: "U".to_string(),
+                        doc: String::new(),
+                        cases: vec![observatory_spec::SpecUnionCase {
+                            name: long.to_string(),
+                            doc: String::new(),
+                            types: Vec::new(),
+                        }],
+                    }],
+                    ..Default::default()
+                },
+            ),
+            (
+                "enums[0].cases[0].name",
+                ContractSpec {
+                    enums: vec![SpecEnum {
+                        name: "E".to_string(),
+                        doc: String::new(),
+                        cases: vec![SpecEnumCase {
+                            name: long.to_string(),
+                            doc: String::new(),
+                            value: 0,
+                        }],
+                    }],
+                    ..Default::default()
+                },
+            ),
+            (
+                "error_enums[0].cases[0].name",
+                ContractSpec {
+                    error_enums: vec![SpecErrorEnum {
+                        name: "Err".to_string(),
+                        doc: String::new(),
+                        cases: vec![SpecEnumCase {
+                            name: long.to_string(),
+                            doc: String::new(),
+                            value: 1,
+                        }],
+                    }],
+                    ..Default::default()
+                },
+            ),
+            (
+                "events[0].name",
+                ContractSpec {
+                    events: vec![SpecEvent {
+                        name: long.to_string(),
+                        doc: String::new(),
+                        prefix_topics: Vec::new(),
+                        params: Vec::new(),
+                        data_format: "single_value".to_string(),
+                    }],
+                    ..Default::default()
+                },
+            ),
+        ];
+        for (path, spec) in cases {
+            let error = ContractInterface::from_spec(spec).unwrap_err();
+            assert!(matches!(error, ObservatoryError::Spec(_)));
+            let message = error.to_string();
+            assert!(message.contains(path), "{path}: {message}");
+            assert!(message.contains("33 bytes"), "{path}: {message}");
+            assert!(
+                !message.contains(long),
+                "error must not echo the oversized name: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn symbol_limit_counts_utf8_bytes() {
+        let sixteen = "é".repeat(16);
+        assert_eq!(sixteen.len(), 32);
+        assert!(ContractInterface::from_spec(ContractSpec {
+            functions: vec![model_function(&sixteen)],
+            ..Default::default()
+        })
+        .is_ok());
+
+        let seventeen = "é".repeat(17);
+        assert_eq!(seventeen.len(), 34);
+        let error = ContractInterface::from_spec(ContractSpec {
+            functions: vec![model_function(&seventeen)],
+            ..Default::default()
+        })
+        .unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("34 bytes"), "{message}");
+        assert!(message.contains("functions[0].name"), "{message}");
+        assert!(!message.contains(seventeen.as_str()), "{message}");
+    }
+
+    #[test]
+    fn from_spec_json_matches_xdr_interface_and_fingerprint() {
+        use observatory_testutil::spec::{spec_error_enum, spec_event, spec_union};
+        use stellar_xdr::ScSpecEventParamLocationV0;
+
+        let spec = spec(vec![
+            spec_function(
+                "store",
+                &[("config", ty_udt("Config"))],
+                Some(ty_udt("Status")),
+            ),
+            spec_struct(
+                "Config",
+                &[
+                    ("owner", ScSpecTypeDef::Address),
+                    ("limit", ScSpecTypeDef::U32),
+                ],
+            ),
+            spec_union(
+                "Payload",
+                &[("None", None), ("Some", Some(vec![ty_udt("Config")]))],
+            ),
+            spec_enum("Status", &[("Active", 0), ("Paused", 1)]),
+            spec_error_enum("Error", &[("NotFound", 1)]),
+            spec_event(
+                "transfer",
+                &["transfer", "v1"],
+                &[(
+                    "amount",
+                    ScSpecTypeDef::I128,
+                    ScSpecEventParamLocationV0::Data,
+                )],
+            ),
+        ]);
+        let expected = ContractInterface::from_spec(spec.clone()).unwrap();
+        let mut document = serde_json::to_value(&spec).unwrap();
+        document["schema_version"] = serde_json::json!(SPEC_JSON_SCHEMA_VERSION);
+        let bytes = serde_json::to_vec(&document).unwrap();
+        let from_json = ContractInterface::from_spec_json(&bytes).unwrap();
+        assert_eq!(from_json, expected);
+        assert_eq!(
+            from_json.fingerprint().unwrap(),
+            expected.fingerprint().unwrap()
+        );
+    }
+
+    #[test]
+    fn from_spec_json_reports_paths_for_invalid_fields() {
+        let valid = r#"{
+            "schema_version": "1.0",
+            "functions": [{"name":"f","doc":"","inputs":[],"outputs":[]}],
+            "structs": [], "unions": [], "enums": [], "error_enums": [], "events": []
+        }"#;
+        assert!(ContractInterface::from_spec_json(valid.as_bytes()).is_ok());
+
+        let cases = [
+            (
+                valid.replace("\"functions\"", "\"extra\": 1, \"functions\""),
+                "$.extra",
+                "unknown field",
+            ),
+            (
+                valid.replace("\"functions\": [", "\"functions\": [{\"bogus\": 1},"),
+                "$.functions[0].bogus",
+                "unknown field",
+            ),
+            (
+                valid.replace("\"name\":\"f\",", ""),
+                "$.functions[0].name",
+                "missing required field",
+            ),
+            (
+                valid.replace("\"schema_version\": \"1.0\"", "\"schema_version\": \"2.0\""),
+                "$.schema_version",
+                "unsupported schema_version",
+            ),
+            (
+                valid.replace("\"structs\": []", "\"structs\": {}, \"extra\": 2"),
+                "$.extra",
+                "unknown field",
+            ),
+            (
+                valid.replace("\"schema_version\": \"1.0\",", ""),
+                "$.schema_version",
+                "missing required field",
+            ),
+        ];
+        for (input, path, needle) in cases {
+            let error = ContractInterface::from_spec_json(input.as_bytes()).unwrap_err();
+            let message = error.to_string();
+            assert!(message.contains(path), "{path}: {message}");
+            assert!(message.contains(needle), "{needle}: {message}");
+        }
+
+        let wrong_type = valid.replace(
+            r#""inputs":[],"outputs":[]"#,
+            r#""inputs":[{"name":"x","doc":"","ty":"not_a_type"}],"outputs":[]"#,
+        );
+        let error = ContractInterface::from_spec_json(wrong_type.as_bytes()).unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("$.functions[0].inputs[0].ty"), "{message}");
+    }
+
+    #[test]
+    fn from_spec_json_bounds_input_size_and_entry_count() {
+        let oversized = vec![b' '; MAX_SPEC_SECTION_BYTES + 1];
+        let error = ContractInterface::from_spec_json(&oversized).unwrap_err();
+        assert!(error.to_string().contains("byte limit"), "{error}");
+
+        // One over MAX_SPEC_ENTRIES minimal functions.
+        let mut document = String::from(r#"{"schema_version":"1.0","functions":["#);
+        let count = MAX_SPEC_ENTRIES + 1;
+        for index in 0..count {
+            if index > 0 {
+                document.push(',');
+            }
+            document.push_str(r#"{"name":"f","doc":"","inputs":[],"outputs":[]}"#);
+        }
+        document.push_str(r#"],"structs":[],"unions":[],"enums":[],"error_enums":[],"events":[]}"#);
+        let error = ContractInterface::from_spec_json(document.as_bytes()).unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("$.functions"), "{message}");
+        assert!(message.contains("more than"), "{message}");
     }
 }
