@@ -2541,6 +2541,94 @@ fn diff_markdown_renders_severity_sections() {
 }
 
 #[test]
+fn diff_breaking_only_filters_human_output_and_keeps_summary_counts() {
+    let old = write_temp(
+        &module_with_spec(&[spec_function("a", &[], None), spec_function("b", &[], None)]),
+        ".wasm",
+    );
+    let new = write_temp(
+        &module_with_spec(&[spec_function("a", &[], None), spec_function("fresh", &[], None)]),
+        ".wasm",
+    );
+    binary()
+        .args([
+            "diff",
+            old.path().to_str().unwrap(),
+            new.path().to_str().unwrap(),
+            "--breaking-only",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "changes: 1 breaking, 1 non-breaking, 0 informational",
+        ))
+        .stdout(predicate::str::contains("function::b"))
+        .stdout(predicate::str::contains("function::fresh").not());
+}
+
+#[test]
+fn diff_breaking_only_markdown_omits_non_breaking_sections() {
+    let old = write_temp(
+        &module_with_spec(&[spec_function("a", &[], None), spec_function("b", &[], None)]),
+        ".wasm",
+    );
+    let new = write_temp(
+        &module_with_spec(&[spec_function("a", &[], None), spec_function("fresh", &[], None)]),
+        ".wasm",
+    );
+    binary()
+        .args([
+            "diff",
+            old.path().to_str().unwrap(),
+            new.path().to_str().unwrap(),
+            "--markdown",
+            "--breaking-only",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("- Non-breaking: 1"))
+        .stdout(predicate::str::contains("## Breaking"))
+        .stdout(predicate::str::contains("`function::b`"))
+        .stdout(predicate::str::contains("function::fresh").not())
+        .stdout(predicate::str::contains("## Non-breaking").not());
+}
+
+#[test]
+fn diff_breaking_only_json_filters_changes_but_keeps_full_summary() {
+    let old = write_temp(
+        &module_with_spec(&[spec_function("a", &[], None), spec_function("b", &[], None)]),
+        ".wasm",
+    );
+    let new = write_temp(
+        &module_with_spec(&[spec_function("a", &[], None), spec_function("fresh", &[], None)]),
+        ".wasm",
+    );
+    let output = binary()
+        .args([
+            "diff",
+            old.path().to_str().unwrap(),
+            new.path().to_str().unwrap(),
+            "--json",
+            "--breaking-only",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let document: Value = serde_json::from_slice(&output).expect("valid JSON");
+    let changes = document["data"]["changes"].as_array().expect("changes array");
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0]["path"], "function::b");
+    assert_eq!(changes[0]["severity"], "breaking");
+    let summary = &document["data"]["summary"];
+    assert_eq!(summary["total"], 2);
+    assert_eq!(summary["breaking"], 1);
+    assert_eq!(summary["non_breaking"], 1);
+    assert_eq!(summary["informational"], 0);
+}
+
+#[test]
 fn config_file_selects_compatibility_policy() {
     let old = write_temp(
         &module_with_spec(&[spec_function("a", &[], None), spec_function("b", &[], None)]),

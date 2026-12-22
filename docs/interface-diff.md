@@ -56,6 +56,13 @@ of those fields are visible.
 suitable for pull requests and reports. Identical inputs produce identical
 Markdown.
 
+`diff --breaking-only` filters human and Markdown output to breaking changes.
+The summary header still shows the full diff counts. In Markdown mode only the
+`## Breaking` section is emitted. With `--json` (which takes precedence over
+`--markdown`), the full `summary` is preserved while `changes` contains only
+breaking entries, so CI can gate on breaking changes without losing the full
+counts.
+
 ## Machine summary
 
 JSON output carries a `summary` object suitable for CI gates:

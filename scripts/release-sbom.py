@@ -24,6 +24,8 @@ import tempfile
 from pathlib import Path
 from urllib.parse import quote
 
+import utils.transport
+import utils.session
 MAX_LOCK_BYTES = 16 * 1024 * 1024
 NAME_RE = re.compile(r'^name = "([^"]+)"$')
 VERSION_RE = re.compile(r'^version = "([^"]+)"$')

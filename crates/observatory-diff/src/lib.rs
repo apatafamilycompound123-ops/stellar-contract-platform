@@ -185,6 +185,23 @@ impl InterfaceDiff {
     pub fn has_breaking_changes(&self) -> bool {
         self.summary.breaking > 0
     }
+
+    /// Return a view containing only breaking changes.
+    ///
+    /// The [`summary`](Self::summary) is preserved verbatim from the full diff so
+    /// counts still describe the complete change set.
+    #[must_use]
+    pub fn breaking_only(&self) -> Self {
+        InterfaceDiff {
+            changes: self
+                .changes
+                .iter()
+                .filter(|change| change.severity == Severity::Breaking)
+                .cloned()
+                .collect(),
+            summary: self.summary.clone(),
+        }
+    }
 }
 
 /// Diff two canonical interfaces. The result is deterministic.
@@ -219,16 +236,34 @@ pub fn diff(old: &ContractInterface, new: &ContractInterface) -> InterfaceDiff {
 /// Render a diff as deterministic Markdown, grouped by severity.
 #[must_use]
 pub fn render_markdown(result: &InterfaceDiff) -> String {
+    render_markdown_inner(result, false)
+}
+
+/// Render a diff as deterministic Markdown showing only breaking changes.
+///
+/// The summary header still reports the full diff counts; only the
+/// non-breaking and informational sections are omitted.
+#[must_use]
+pub fn render_markdown_breaking_only(result: &InterfaceDiff) -> String {
+    render_markdown_inner(result, true)
+}
+
+fn render_markdown_inner(result: &InterfaceDiff, breaking_only: bool) -> String {
     let mut out = String::from("# Interface diff\n\n");
     out.push_str(&format!(
         "- Breaking: {}\n- Non-breaking: {}\n- Informational: {}\n",
         result.summary.breaking, result.summary.non_breaking, result.summary.informational
     ));
-    for (severity, title) in [
-        (Severity::Breaking, "Breaking"),
-        (Severity::NonBreaking, "Non-breaking"),
-        (Severity::Informational, "Informational"),
-    ] {
+    let sections: &[(Severity, &str)] = if breaking_only {
+        &[(Severity::Breaking, "Breaking")]
+    } else {
+        &[
+            (Severity::Breaking, "Breaking"),
+            (Severity::NonBreaking, "Non-breaking"),
+            (Severity::Informational, "Informational"),
+        ]
+    };
+    for &(severity, title) in sections {
         out.push_str(&format!("\n## {title}\n\n"));
         let mut any = false;
         for change in result

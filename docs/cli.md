@@ -120,10 +120,16 @@ SSRF policy before any request. Without the `live` feature, omitting
 `--rpc-fixture` and the file fails with an actionable usage error (exit `2`).
 The default unit test suite stays offline.
 
-### `diff <OLD> <NEW>`
+### `diff <OLD> <NEW> [--markdown] [--breaking-only]`
 
 Diff two contract interfaces. Changes are classified as breaking,
 non-breaking, or informational. Always exits `0`.
+
+`--breaking-only` restricts human output and `--markdown` to breaking changes
+only; the summary header still reports the full diff counts. With `--json`
+(or `--format json`), the report is always JSON (taking precedence over
+`--markdown`) and retains the full `summary` counts while `changes` is filtered
+to breaking entries.
 
 ### `compat <OLD> <NEW> [--policy strict|lenient|additive] [--policy-file <FILE>]`
 
